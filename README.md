@@ -37,8 +37,11 @@ Skrivet i PowerShell, kräver inget annat än Windows och appen ntfy i mobilen.
 4. Lägg ut lockbetet (vanlig PowerShell):
 
    ```powershell
-   C:\datorvakt\Lockbete.ps1
+   powershell -ExecutionPolicy RemoteSigned -File C:\datorvakt\Lockbete.ps1
    ```
+
+   På en dator där Windows inte tillåter skript måste alla kommandon i tabellen nedan köras på samma sätt,
+   med `powershell -ExecutionPolicy RemoteSigned -File` framför.
 
 5. Slå på bevakningen av lockbetet och stöldvakten. Öppna PowerShell **som administratör** och kör:
 
