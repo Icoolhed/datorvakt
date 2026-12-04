@@ -1,0 +1,841 @@
+﻿#Requires -Version 5.1
+<#
+Datorvakt: larmar när datorns säkerhetsläge ändras.
+
+  .\Vakt.ps1              jämför nuläget mot utgångsläget och larmar vid ändringar
+  .\Vakt.ps1 -Init        sparar nuläget som nytt utgångsläge utan att larma
+  .\Vakt.ps1 -TestaLarm   visar en provnotis (och skickar en till mobilen om den är inställd)
+  .\Vakt.ps1 -Livstecken  vanlig kontroll, och dessutom ett kort "larmet går" till mobilen
+  .\Vakt.ps1 -Simulera    övning: låtsas att ett allvarligt intrång har skett och larmar som på riktigt.
+                          Inget ändras på datorn och utgångsläget rörs inte. Allt märks med TEST.
+
+Varje ändring larmar en gång och blir sedan en del av utgångsläget.
+Kritiska fel (skydd avstängt) larmar vid varje körning tills de är åtgärdade.
+Loggar: state\larm.log (händelser) och state\fel.log (sådant som inte gick att läsa av).
+#>
+[CmdletBinding()]
+param(
+    [switch]$Init,
+    [switch]$TestaLarm,
+    [switch]$Livstecken,
+    [switch]$Simulera,
+    # Används av uppgiften "Datorvakt lockbete", som startas när Windows loggat att en lockbetesfil lästs.
+    [switch]$Lockbete,
+    # Används av uppgiften "Datorvakt stöldvakt", som startas när ett annat program än webbläsaren
+    # läst webbläsarens sparade inloggningar. Inställningarna ligger i state\stoldvakt.json.
+    [switch]$Stold,
+    [string]$LockFil,
+    [string]$LockProgram
+)
+
+$ErrorActionPreference = 'Stop'
+$StateDir    = Join-Path $PSScriptRoot 'state'
+$BaslinjeFil = Join-Path $StateDir 'baslinje.json'
+$LoggFil     = Join-Path $StateDir 'larm.log'
+$FelFil      = Join-Path $StateDir 'fel.log'
+$StatusFil   = Join-Path $StateDir 'status.json'
+$HardadFil   = Join-Path $StateDir 'harda-fore.json'   # finns om Harda.ps1 har körts på den här datorn
+$EgenTask    = 'Datorvakt'
+New-Item -ItemType Directory -Force $StateDir | Out-Null
+
+# Nycklar som aldrig tas bort ur utgångsläget (program som startas och stängs ska inte larma om och om igen).
+$Klibbiga = @('port/')
+
+# Lägen som ska larma vid varje körning så länge de är fel.
+$Kritiska = [ordered]@{
+    'defender/AntivirusEnabled'          = 'True'
+    'defender/RealTimeProtectionEnabled' = 'True'
+    'defender/IsTamperProtected'         = 'True'
+    'brandvägg/Domain'                   = 'True'
+    'brandvägg/Private'                  = 'True'
+    'brandvägg/Public'                   = 'True'
+    'uac/EnableLUA'                      = '1'
+}
+# Gäller bara på datorer där Harda.ps1 har körts, annars skulle de larma i ett.
+$KritiskaEfterHardning = [ordered]@{
+    'defender/EnableNetworkProtection' = '1'
+    'skriptvärd/Avstängd'              = 'True'
+}
+
+# ---------- Namn som används i larm och logg ----------
+
+$DefNamn = @{
+    AntivirusEnabled             = 'Defender antivirus'
+    RealTimeProtectionEnabled    = 'Defenders realtidsskydd'
+    IsTamperProtected            = 'Defenders manipuleringsskydd'
+    BehaviorMonitorEnabled       = 'Defenders beteendeövervakning'
+    IoavProtectionEnabled        = 'Defenders genomsökning av nedladdade filer'
+    EnableControlledFolderAccess = 'Kontrollerad mappåtkomst'
+    PUAProtection                = 'Skyddet mot oönskade program'
+    EnableNetworkProtection      = 'Defenders nätverksskydd'
+    MAPSReporting                = 'Defenders molnskydd'
+}
+$NatNamn = @{ Domain = 'domännätverk'; Private = 'privata nätverk'; Public = 'offentliga nätverk' }
+$UacNamn = @{
+    EnableLUA                  = 'UAC (frågan om administratörsrätt)'
+    ConsentPromptBehaviorAdmin = 'UAC-nivån för administratörer'
+    PromptOnSecureDesktop      = 'UAC på säkert skrivbord'
+}
+# Samma regler som Harda.ps1 slår på.
+$RegelNamn = @{
+    '56a863a9-875e-4185-98a7-b882c64b5ce5' = 'Sårbara signerade drivrutiner'
+    '9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2' = 'Stöld av inloggningar ur Windows'
+    'e6db77e5-3df2-4cf1-b95a-636979351e5b' = 'Dold autostart via WMI'
+    'd3e037e1-3eb8-44c8-a917-57927947596d' = 'Skript som startar nedladdade program'
+    'be9ba2d9-53ea-4cdc-84e5-9b1eeee46550' = 'Program ur mejl och webbmejl'
+    'b2b3f03d-6a65-4f7b-a9c7-1c7ef74a9ba4' = 'Osignerade program från USB'
+    '33ddedf1-c6e0-47cb-833e-de6133960387' = 'Omstart till felsäkert läge'
+    'd4f940ab-401b-4efc-aadc-ad5f3c50688a' = 'Office startar andra program'
+    '3b576869-a4ec-4529-8536-b80a7769e899' = 'Office skapar programfiler'
+    '75668c1f-73b5-4cf0-bb93-3ecf5cb7cc84' = 'Office injicerar kod i andra program'
+    '92e97fa1-2edf-4476-bdd6-9dd0b4dddc7b' = 'Systemanrop från Office-makron'
+    '26190899-1602-49e8-8b27-eb1d0a1ce869' = 'Outlook/Teams startar andra program'
+    '7674ba52-37eb-4a4f-a9a1-f0f9a1619a2c' = 'Adobe Reader startar andra program'
+    '5beb7efe-fd9a-4556-801d-275e5ffc04cc' = 'Förvrängda skript'
+    'c1db55ab-c21a-4637-bb3f-a12568109d35' = 'Utökat skydd mot utpressningsprogram'
+    'c0033c00-d16d-4114-a5a0-dc9b3a7d2ceb' = 'Kopierade eller förfalskade systemverktyg'
+}
+# Vad varje bevakning heter när den läggs till eller inte går att läsa av.
+$DelNamn = @{
+    'defender/' = 'Defender'; 'skriptvärd/' = 'Windows Script Host'; 'brandvägg/' = 'brandväggen'; 'uac/' = 'UAC'
+    'fjärrskrivbord/' = 'fjärrskrivbord'; 'admin/' = 'administratörer'; 'konto/' = 'användarkonton'
+    'port/' = 'program som lyssnar på nätverket'; 'autostart/' = 'autostart'; 'schemalagt/' = 'schemalagda uppgifter'
+    'tjänst/' = 'tjänster'; 'hosts/' = 'hosts-filen'; 'hot/' = 'Defender-fynd'; 'proxy/' = 'proxyinställningar'
+    'dns/' = 'fasta DNS-servrar'; 'rotcert/' = 'rotcertifikat'; 'tillägg/' = 'webbläsartillägg'
+    'tailscale/' = 'enheter i Tailscale-nätet'; 'brandregel/' = 'brandväggsregler för inkommande trafik'
+}
+
+function Get-PaAv($v) {
+    switch ("$v") { 'True' { 'på' } 'False' { 'av' } '1' { 'på' } '0' { 'av' } '2' { 'bara loggning' } default { "$v" } }
+}
+function Get-RegelLage($v) {
+    switch ("$v") { '0' { 'av' } '1' { 'blockerar' } '2' { 'loggar bara' } '6' { 'varnar' } default { "$v" } }
+}
+
+# Gör en ändring till en vanlig mening. Text = hela meningen (logg och notis på datorn),
+# Kort = samma utan sökvägar och kommandon (skickas till mobilen).
+function Format-Handelse([string]$Typ, [string]$K, $Gammalt, $Nytt) {
+    $delar = $K.Split('/')
+    $kat   = $delar[0]
+    $namn  = ($delar | Select-Object -Skip 1) -join '/'
+    $sist  = $delar[-1]
+    $t = "$Typ`: $K"
+    $d = $null
+    $detalj = switch ($Typ) { 'Nytt' { "$Nytt" } 'Ändrat' { "$Nytt (tidigare: $Gammalt)" } default { "(tidigare: $Gammalt)" } }
+    function Valj($n, $a, $b) { switch ($Typ) { 'Nytt' { $n } 'Ändrat' { $a } default { $b } } }
+
+    switch ($kat) {
+        'defender' {
+            if ($namn -like 'regel/*') {
+                $n = if ($RegelNamn.ContainsKey($sist)) { $RegelNamn[$sist] } else { $sist }
+                $t = Valj "Defender-regeln '$n' är nu: $(Get-RegelLage $Nytt)" `
+                          "Defender-regeln '$n' ändrades från $(Get-RegelLage $Gammalt) till $(Get-RegelLage $Nytt)" `
+                          "Defender-regeln '$n' togs bort (var: $(Get-RegelLage $Gammalt))"
+            }
+            elseif ($namn -like 'undantag/*') {
+                $t = Valj 'Nytt undantag i Defender (det här genomsöks inte längre)' 'Ett undantag i Defender ändrades' 'Ett undantag i Defender togs bort'
+                $d = ($delar | Select-Object -Skip 3) -join '/'
+            }
+            elseif ($namn -eq 'SignaturerFärska') {
+                $t = if ("$Nytt" -eq 'True') { 'Defenders virusdefinitioner är aktuella' }
+                     elseif ($Typ -eq 'Borta') { 'Defenders virusdefinitioner rapporteras inte längre' }
+                     else { 'Defenders virusdefinitioner är äldre än tre dagar' }
+            }
+            else {
+                $n = if ($DefNamn.ContainsKey($namn)) { $DefNamn[$namn] } else { "Defender-inställningen $namn" }
+                $t = Valj "$n är $(Get-PaAv $Nytt)" "$n ändrades från $(Get-PaAv $Gammalt) till $(Get-PaAv $Nytt)" "$n rapporteras inte längre"
+            }
+        }
+        'brandvägg' {
+            $n = if ($NatNamn.ContainsKey($namn)) { $NatNamn[$namn] } else { $namn }
+            $t = Valj "Brandväggen för $n är $(Get-PaAv $Nytt)" "Brandväggen för $n ändrades från $(Get-PaAv $Gammalt) till $(Get-PaAv $Nytt)" "Brandväggen för $n rapporteras inte längre"
+        }
+        'uac' {
+            $n = if ($UacNamn.ContainsKey($namn)) { $UacNamn[$namn] } else { "UAC-inställningen $namn" }
+            $t = Valj "$n har värdet $Nytt" "$n ändrades från $Gammalt till $Nytt" "$n rapporteras inte längre"
+        }
+        'fjärrskrivbord' {
+            $t = if ($Typ -eq 'Borta') { 'Fjärrskrivbord rapporteras inte längre' }
+                 elseif ("$Nytt" -eq 'True') { 'Fjärrskrivbord slogs på' }
+                 elseif ($Typ -eq 'Ändrat') { 'Fjärrskrivbord slogs av' }
+                 else { 'Fjärrskrivbord är av' }
+        }
+        'skriptvärd' {
+            $t = if ($Typ -eq 'Borta') { 'Windows Script Host rapporteras inte längre' }
+                 elseif ("$Nytt" -eq 'True') { 'Windows Script Host är avstängd (så ska det vara)' }
+                 else { 'Windows Script Host är påslagen (kan köra .vbs- och .wsf-skript)' }
+        }
+        'admin' { $t = Valj "Nytt administratörskonto: $namn" "Administratörskontot $namn ändrades" "$namn är inte längre administratör" }
+        'konto' { $t = Valj "Nytt användarkonto: $namn ($Nytt)" "Kontot $namn ändrades från $Gammalt till $Nytt" "Kontot $namn togs bort" }
+        'port' {
+            $p = if ($delar[1] -eq 'dynamisk') { '' } else { " (port $($delar[1]))" }
+            $t = Valj "$sist började lyssna på nätverket$p" "$sist lyssnar på nätverket$p" "$sist lyssnar inte längre på nätverket$p"
+        }
+        'autostart' {
+            $t = Valj "Nytt program startar automatiskt: $sist" "Autostarten för $sist ändrades" "$sist startar inte längre automatiskt"
+            $d = $detalj
+        }
+        'schemalagt' {
+            $u = $namn.TrimStart('\')
+            $t = Valj "Ny schemalagd uppgift: $u" "Den schemalagda uppgiften $u ändrades" "Den schemalagda uppgiften $u togs bort"
+            $d = $detalj
+        }
+        'tjänst' {
+            $t = Valj "Ny tjänst som startar automatiskt: $namn" "Tjänsten $namn pekar på en ny fil" "Tjänsten $namn finns inte längre"
+            $d = $detalj
+        }
+        'hosts' { $t = Valj 'Hosts-filen bevakas' 'Hosts-filen har ändrats (den styr vilka adresser namn pekar på)' 'Hosts-filen kunde inte läsas' }
+        'hot' {
+            $t = Valj 'Defender hittade ett hot' 'Ett Defender-fynd ändrades' 'Ett äldre Defender-fynd har fallit ur historiken'
+            $d = $detalj
+        }
+        'proxy' {
+            if ($namn -eq 'Påslagen') {
+                $t = if ($Typ -eq 'Borta') { 'Proxyinställningen rapporteras inte längre' }
+                     elseif ("$Nytt" -eq 'True') { 'Webbproxy slogs på (trafiken kan ledas via en annan dator)' }
+                     else { 'Webbproxy är av' }
+            }
+            else {
+                $t = Valj 'En proxyadress har ställts in (trafiken kan ledas via en annan dator)' 'Proxyadressen ändrades' 'Proxyadressen togs bort'
+                $d = $detalj
+            }
+        }
+        'dns' {
+            $t = Valj "Fast DNS-server inställd på nätverkskortet $namn" "DNS-servern för nätverkskortet $namn ändrades" "Den fasta DNS-servern på nätverkskortet $namn togs bort"
+            $d = $detalj
+        }
+        'rotcert' {
+            $t = Valj 'Nytt rotcertifikat installerat (kan användas för att läsa krypterad trafik)' 'Ett rotcertifikat ändrades' 'Ett rotcertifikat togs bort'
+            $d = $detalj
+        }
+        'tillägg' {
+            $v = if ($Typ -eq 'Borta') { $Gammalt } else { $Nytt }
+            $t = Valj "Nytt webbläsartillägg i $($delar[1]): $v" "Tillägget $v i $($delar[1]) bytte namn (tidigare: $Gammalt)" "Tillägget $v togs bort ur $($delar[1])"
+        }
+        'tailscale' {
+            $t = Valj "Ny enhet i Tailscale-nätet: $namn" "Enheten $namn i Tailscale-nätet ändrades" "Enheten $namn finns inte längre i Tailscale-nätet"
+            $d = $detalj
+        }
+        'brandregel' {
+            $kortnamn = if ($namn -like '*\*') { Split-Path $namn -Leaf } else { $namn -replace '^regel: ', '' }
+            $t = Valj "Ny brandväggsregel släpper in trafik till $kortnamn" "Brandväggsregeln för $kortnamn ändrades" "Brandväggsregeln för $kortnamn togs bort"
+            if ($namn -like '*\*') { $d = if ($Typ -eq 'Borta') { "($namn)" } else { $namn } }
+        }
+        default { $d = $detalj }
+    }
+    $text = if (-not $d) { $t } elseif ("$d".StartsWith('(')) { "$t $d" } else { "$t`: $d" }
+    [pscustomobject]@{ Kort = $t; Text = $text }
+}
+
+function Get-KritiskText([string]$K) {
+    $namn = ($K.Split('/') | Select-Object -Skip 1) -join '/'
+    switch ($K.Split('/')[0]) {
+        'defender' {
+            if ($namn -like 'regel/*') {
+                $id = $K.Split('/')[-1]
+                "KRITISKT: Defender-regeln '$($RegelNamn[$id])' är avstängd"
+            }
+            else { "KRITISKT: $($DefNamn[$namn]) är av" }
+        }
+        'brandvägg'  { "KRITISKT: brandväggen för $($NatNamn[$namn]) är av" }
+        'uac'        { 'KRITISKT: UAC (frågan om administratörsrätt) är avstängt' }
+        'skriptvärd' { 'KRITISKT: Windows Script Host är påslagen igen' }
+        default      { "KRITISKT: $K" }
+    }
+}
+
+# ---------- Insamling ----------
+# Varje insamlare returnerar en hashtabell nyckel -> värde. Alla nycklar börjar med insamlarens prefix.
+# Kastar en insamlare ett fel behålls det gamla läget för den delen (se körningen längre ner).
+
+$Insamlare = [ordered]@{}
+
+$Insamlare['defender/'] = {
+    $h = @{}
+    $s = Get-MpComputerStatus
+    $p = Get-MpPreference
+    foreach ($n in 'AntivirusEnabled', 'RealTimeProtectionEnabled', 'IsTamperProtected', 'BehaviorMonitorEnabled', 'IoavProtectionEnabled') {
+        $h["defender/$n"] = "$($s.$n)"
+    }
+    foreach ($n in 'EnableControlledFolderAccess', 'PUAProtection', 'EnableNetworkProtection', 'MAPSReporting') {
+        $h["defender/$n"] = "$($p.$n)"
+    }
+    $h['defender/SignaturerFärska'] = "$(((Get-Date) - $s.AntivirusSignatureLastUpdated).TotalDays -le 3)"
+    foreach ($typ in 'ExclusionPath', 'ExclusionProcess', 'ExclusionExtension') {
+        foreach ($v in @($p.$typ)) {
+            if ($v -and "$v" -notlike 'N/A*') { $h["defender/undantag/$typ/$v"] = 'finns' }
+        }
+    }
+    $ids = @($p.AttackSurfaceReductionRules_Ids)
+    $act = @($p.AttackSurfaceReductionRules_Actions)
+    for ($i = 0; $i -lt $ids.Count; $i++) {
+        if ($ids[$i]) { $h["defender/regel/$("$($ids[$i])".ToLower())"] = "$($act[$i])" }
+    }
+    $h
+}
+
+$Insamlare['skriptvärd/'] = {
+    $v = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Script Host\Settings' -ErrorAction SilentlyContinue).Enabled
+    @{ 'skriptvärd/Avstängd' = "$("$v" -eq '0')" }
+}
+
+$Insamlare['brandvägg/'] = {
+    $h = @{}
+    Get-NetFirewallProfile | ForEach-Object { $h["brandvägg/$($_.Name)"] = "$($_.Enabled)" }
+    $h
+}
+
+$Insamlare['uac/'] = {
+    $h = @{}
+    $r = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    foreach ($n in 'EnableLUA', 'ConsentPromptBehaviorAdmin', 'PromptOnSecureDesktop') { $h["uac/$n"] = "$($r.$n)" }
+    $h
+}
+
+$Insamlare['fjärrskrivbord/'] = {
+    $r = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+    @{ 'fjärrskrivbord/Påslaget' = "$($r.fDenyTSConnections -eq 0)" }
+}
+
+$Insamlare['admin/'] = {
+    $h = @{}
+    Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { $h["admin/$($_.Name)"] = 'medlem' }
+    $h
+}
+
+$Insamlare['konto/'] = {
+    $h = @{}
+    Get-LocalUser | ForEach-Object { $h["konto/$($_.Name)"] = $(if ($_.Enabled) { 'aktivt' } else { 'inaktivt' }) }
+    $h
+}
+
+$Insamlare['port/'] = {
+    $h = @{}
+    $namn = @{}
+    Get-NetTCPConnection -State Listen |
+        Where-Object { $_.LocalAddress -notlike '127.*' -and $_.LocalAddress -ne '::1' } |
+        ForEach-Object {
+            $procId = $_.OwningProcess
+            if (-not $namn.ContainsKey($procId)) {
+                $pr = Get-Process -Id $procId -ErrorAction SilentlyContinue
+                $namn[$procId] = $(if ($pr) { $pr.ProcessName } else { "pid$procId" })
+            }
+            # Portar i det dynamiska intervallet byts vid varje start, så där räknas bara programmet.
+            if ($_.LocalPort -ge 49152) { $h["port/dynamisk/$($namn[$procId])"] = 'lyssnar' }
+            else { $h["port/$($_.LocalPort)/$($namn[$procId])"] = 'lyssnar' }
+        }
+    $h
+}
+
+$Insamlare['autostart/'] = {
+    $h = @{}
+    $nycklar = @(
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'
+    )
+    foreach ($k in $nycklar) {
+        if (-not (Test-Path $k)) { continue }
+        $kort = $k -replace '^(HK..):\\SOFTWARE\\(WOW6432Node\\)?Microsoft\\Windows\\CurrentVersion\\', '$1-$2' -replace '\\', ''
+        (Get-Item $k).GetValueNames() | Where-Object { $_ } | ForEach-Object {
+            $h["autostart/$kort/$_"] = "$((Get-Item $k).GetValue($_, $null, 'DoNotExpandEnvironmentNames'))"
+        }
+    }
+    foreach ($mapp in 'Startup', 'CommonStartup') {
+        $sokvag = [Environment]::GetFolderPath($mapp)
+        if ($sokvag -and (Test-Path $sokvag)) {
+            Get-ChildItem $sokvag -File -Force | Where-Object Name -ne 'desktop.ini' | ForEach-Object {
+                $h["autostart/$mapp/$($_.Name)"] = "$($_.Length) byte, $($_.LastWriteTime.ToString('s'))"
+            }
+        }
+    }
+    $h
+}
+
+$Insamlare['schemalagt/'] = {
+    $h = @{}
+    Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\Microsoft\*' -and $_.TaskName -notlike "$EgenTask*" } | ForEach-Object {
+        $gor = ($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)".Trim() }) -join ' | '
+        if ($_.State -eq 'Disabled') { $gor = "(avstängd) $gor" }
+        $h["schemalagt/$($_.TaskPath)$($_.TaskName)"] = $gor
+    }
+    $h
+}
+
+$Insamlare['tjänst/'] = {
+    $h = @{}
+    Get-CimInstance Win32_Service -Filter "StartMode='Auto'" |
+        Where-Object { $_.PathName -and $_.PathName -notmatch '^"?[A-Za-z]:\\Windows\\' } |
+        ForEach-Object {
+            # Defender byter mapp vid varje plattformsuppdatering. Versionsnumret byts ut så att det inte larmar varje månad.
+            $h["tjänst/$($_.Name)"] = $_.PathName -replace '\\Platform\\[\d.\-]+\\', '\Platform\*\'
+        }
+    $h
+}
+
+$Insamlare['hosts/'] = {
+    $fil = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+    # Tailscale skriver sina egna enheter i hosts-filen och ändrar dem när en enhet läggs till eller tas bort.
+    # Den delen räknas inte här (enheterna bevakas under tailscale/), bara resten av filen.
+    $text = [IO.File]::ReadAllText($fil)
+    $text = [regex]::Replace($text, '(?s)# TailscaleHostsSectionStart.*?# TailscaleHostsSectionEnd\r?\n?', '')
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $hash = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)))) -replace '-', ''
+    @{ 'hosts/sha256' = $hash }
+}
+
+$Insamlare['hot/'] = {
+    $h = @{}
+    Get-MpThreatDetection | ForEach-Object {
+        $vad = (@($_.Resources) -join ', ')
+        if ($vad.Length -gt 200) { $vad = $vad.Substring(0, 200) + '...' }
+        $h["hot/$($_.DetectionID)"] = "$($_.InitialDetectionTime.ToString('s')) $vad"
+    }
+    $h
+}
+
+$Insamlare['proxy/'] = {
+    $h = @{}
+    $r = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+    $h['proxy/Påslagen'] = "$($r.ProxyEnable -eq 1)"
+    if ($r.ProxyServer)   { $h['proxy/Server'] = "$($r.ProxyServer)" }
+    if ($r.AutoConfigURL) { $h['proxy/Autokonfiguration'] = "$($r.AutoConfigURL)" }
+    $h
+}
+
+# Bara DNS-servrar som ställts in för hand räknas. De som nätverket delar ut byts med varje wifi.
+$Insamlare['dns/'] = {
+    $h = @{}
+    $kort = @{}
+    Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { $kort["$($_.InterfaceGuid)".ToUpper()] = $_.Name }
+    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces' | ForEach-Object {
+        $ns = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).NameServer
+        if ($ns) {
+            $g = $_.PSChildName.ToUpper()
+            $n = if ($kort.ContainsKey($g)) { $kort[$g] -replace '/', '-' } else { $g }
+            $h["dns/$n"] = "$ns"
+        }
+    }
+    $h
+}
+
+$Insamlare['rotcert/'] = {
+    $h = @{}
+    $dator = @{}
+    Get-ChildItem Cert:\LocalMachine\Root | ForEach-Object {
+        $dator[$_.Thumbprint] = $true
+        $h["rotcert/dator/$($_.Thumbprint)"] = "$($_.Subject)"
+    }
+    # Användarens lista visar även datorns certifikat, så bara de som är unika för användaren tas med.
+    Get-ChildItem Cert:\CurrentUser\Root | Where-Object { -not $dator.ContainsKey($_.Thumbprint) } | ForEach-Object {
+        $h["rotcert/användare/$($_.Thumbprint)"] = "$($_.Subject)"
+    }
+    $h
+}
+
+$Insamlare['tillägg/'] = {
+    $h = @{}
+    $krom = [ordered]@{
+        Chrome  = "$env:LOCALAPPDATA\Google\Chrome\User Data"
+        Edge    = "$env:LOCALAPPDATA\Microsoft\Edge\User Data"
+        Brave   = "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\User Data"
+        Vivaldi = "$env:LOCALAPPDATA\Vivaldi\User Data"
+    }
+    foreach ($b in $krom.Keys) {
+        if (-not (Test-Path $krom[$b])) { continue }
+        $profiler = Get-ChildItem $krom[$b] -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'Default' -or $_.Name -like 'Profile *' }
+        foreach ($pr in $profiler) {
+            $ext = Join-Path $pr.FullName 'Extensions'
+            if (-not (Test-Path $ext)) { continue }
+            foreach ($mapp in (Get-ChildItem $ext -Directory -ErrorAction SilentlyContinue)) {
+                $id = $mapp.Name
+                if ($id -eq 'Temp') { continue }
+                $nyckel = "tillägg/$b/$id"
+                # Går namnet inte att läsa (filen skrivs just nu) behålls det gamla, så att det inte ser ut som en ändring.
+                $namn = if ($bas.ContainsKey($nyckel)) { $bas[$nyckel] } else { $id }
+                try {
+                    $ver = Get-ChildItem $mapp.FullName -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                    $m = Get-Content (Join-Path $ver.FullName 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $n = "$($m.name)"
+                    if ($n -match '^__MSG_(.+)__$') {
+                        $msg = $Matches[1]
+                        $sprak = if ($m.default_locale) { $m.default_locale } else { 'en' }
+                        $ms = Get-Content (Join-Path $ver.FullName "_locales\$sprak\messages.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+                        $traff = $ms.PSObject.Properties | Where-Object { $_.Name -ieq $msg } | Select-Object -First 1
+                        $n = if ($traff) { "$($traff.Value.message)" } else { '' }
+                    }
+                    if ($n) { $namn = $n }
+                }
+                catch { }
+                $h[$nyckel] = $namn
+            }
+        }
+    }
+    $rav = [ordered]@{ Firefox = "$env:APPDATA\Mozilla\Firefox\Profiles"; Zen = "$env:APPDATA\zen\Profiles" }
+    foreach ($b in $rav.Keys) {
+        if (-not (Test-Path $rav[$b])) { continue }
+        foreach ($pr in (Get-ChildItem $rav[$b] -Directory -ErrorAction SilentlyContinue)) {
+            $fil = Join-Path $pr.FullName 'extensions.json'
+            if (-not (Test-Path $fil)) { continue }
+            $j = Get-Content $fil -Raw -Encoding UTF8 | ConvertFrom-Json
+            # Firefox egna delar (t.ex. sidan Ny flik) uppdateras ibland in i profilen. De är dolda och har Mozillas
+            # systemsignatur (signedState 3), som inget tillägg utifrån kan få, och räknas därför inte.
+            $j.addons | Where-Object { $_.type -eq 'extension' -and $_.location -eq 'app-profile' -and -not ($_.hidden -and $_.signedState -eq 3) } | ForEach-Object {
+                $n = "$($_.defaultLocale.name)"
+                $h["tillägg/$b/$($_.id)"] = $(if ($n) { $n } else { "$($_.id)" })
+            }
+        }
+    }
+    $h
+}
+
+$Insamlare['tailscale/'] = {
+    $exe = (Get-Command tailscale -ErrorAction SilentlyContinue).Source
+    if (-not $exe) { $exe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe' }
+    if (-not (Test-Path $exe)) { return @{} }   # Tailscale finns inte på den här datorn
+    $ErrorActionPreference = 'Continue'
+    # Tailscale skriver UTF-8. Utan det här tolkas å/ä/ö olika beroende på hur skriptet startats, vilket ger falsklarm.
+    $gammal = [Console]::OutputEncoding
+    try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
+    try { $ut = & $exe status --json }
+    finally { try { [Console]::OutputEncoding = $gammal } catch { } }
+    if ($LASTEXITCODE -ne 0 -or -not $ut) { throw 'Tailscale svarade inte' }
+    $j = ($ut | Out-String) | ConvertFrom-Json
+    if ($j.BackendState -ne 'Running') { throw "Tailscale är inte igång ($($j.BackendState))" }
+    $h = @{}
+    if ($j.Peer) {
+        foreach ($p in $j.Peer.PSObject.Properties) {
+            $e = $p.Value
+            $agare = ($j.User.PSObject.Properties | Where-Object { $_.Name -eq "$($e.UserID)" } | Select-Object -First 1).Value.LoginName
+            # Namnet i Tailscale-nätet är unikt. Datornamnet är det inte (två telefoner kan heta "localhost").
+            $unikt = "$($e.DNSName)".Split('.')[0]
+            if (-not $unikt) { $unikt = "$($e.HostName)" }
+            $h["tailscale/$($unikt -replace '/', '-')"] = "$($e.HostName), $($e.OS), $agare"
+        }
+    }
+    $h
+}
+
+# Regler som släpper in trafik utifrån. Läses ur registret eftersom Get-NetFirewallRule tar för lång tid.
+$Insamlare['brandregel/'] = {
+    $h = @{}
+    $nyckel = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules'
+    foreach ($vn in $nyckel.GetValueNames()) {
+        $d = @{}
+        foreach ($x in "$($nyckel.GetValue($vn))".Split('|')) {
+            $i = $x.IndexOf('=')
+            if ($i -gt 0) { $d[$x.Substring(0, $i)] = $x.Substring($i + 1) }
+        }
+        if ($d['Action'] -ne 'Allow' -or $d['Active'] -ne 'TRUE' -or $d['Dir'] -ne 'In') { continue }
+        # Regler för appar från Microsoft Store byter namn vid varje uppdatering och hoppas över.
+        if ($d.ContainsKey('PFN') -or $d.ContainsKey('LUOwn') -or $d.ContainsKey('LUAuth')) { continue }
+        if ($d['App']) {
+            # Versionsnummer i sökvägen byts ut, så att en uppdatering av samma program inte larmar.
+            $app = $d['App'].ToLower() -replace '\\app-[\d.]+\\', '\app-*\' -replace '\\version-[0-9a-f]+\\', '\version-*\' `
+                -replace '_[\d.]+_(x64|x86|arm64|neutral)__', '_*_$1__' -replace '\\\d+(\.\d+){2,}\\', '\*\'
+            $h["brandregel/$($app -replace '/', '-')"] = 'tillåten'
+        }
+        else { $h["brandregel/regel: $($d['Name'] -replace '/', '-')"] = 'tillåten' }
+    }
+    $h
+}
+
+# ---------- Hjälpfunktioner ----------
+
+function Write-Logg([string]$Rad) {
+    $markning = if ($Simulera) { '[TEST] ' } else { '' }
+    Add-Content -Path $LoggFil -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm')  $markning$Rad" -Encoding UTF8
+}
+
+# Tekniska fel hamnar i en egen fil, så att larmloggen bara innehåller händelser.
+function Write-Fel([string]$Rad) {
+    Add-Content -Path $FelFil -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm')  $Rad" -Encoding UTF8
+}
+
+function Read-Baslinje {
+    $h = @{}
+    if (Test-Path $BaslinjeFil) {
+        $o = Get-Content $BaslinjeFil -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = "$($p.Value)" }
+    }
+    $h
+}
+
+function Save-Baslinje([hashtable]$H) {
+    $o = [ordered]@{}
+    foreach ($k in ($H.Keys | Sort-Object)) { $o[$k] = $H[$k] }
+    # Skriv till tillfällig fil först så att en avbruten körning inte lämnar ett trasigt utgångsläge.
+    $tmp = "$BaslinjeFil.tmp"
+    $o | ConvertTo-Json -Depth 3 | Set-Content -Path $tmp -Encoding UTF8
+    Move-Item -Path $tmp -Destination $BaslinjeFil -Force
+}
+
+# Håller reda på när larmet senast körde och hur många larm som gått i dag (används av livstecknet).
+function Update-Status([int]$NyaLarm) {
+    $idag = (Get-Date).ToString('yyyy-MM-dd')
+    $antal = 0
+    if (Test-Path $StatusFil) {
+        try {
+            $s = Get-Content $StatusFil -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($s.Datum -eq $idag) { $antal = [int]$s.Larm }
+        }
+        catch { }
+    }
+    $antal += $NyaLarm
+    @{ Datum = $idag; Larm = $antal; SenasteKontroll = (Get-Date).ToString('s') } | ConvertTo-Json | Set-Content -Path $StatusFil -Encoding UTF8
+    $antal
+}
+
+function Show-Larm([string]$Titel, [string[]]$Rader) {
+    [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+    [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+    $esc = { param($s) [System.Security.SecurityElement]::Escape($s) }
+    $visa = @($Rader | Select-Object -First 4)
+    if ($Rader.Count -gt 4) { $visa += "+ $($Rader.Count - 4) till, se loggen" }
+    $text = ($visa | ForEach-Object { "<text>$(& $esc $_)</text>" }) -join ''
+    $logg = & $esc ([System.Uri]$LoggFil).AbsoluteUri
+    $xml = "<toast scenario='reminder' activationType='protocol' launch='$logg'><visual><binding template='ToastGeneric'>" +
+           "<text>$(& $esc $Titel)</text>$text</binding></visual>" +
+           "<actions><action content='Visa logg' activationType='protocol' arguments='$logg'/><action content='Stäng' activationType='system' arguments='dismiss'/></actions></toast>"
+    $doc = New-Object Windows.Data.Xml.Dom.XmlDocument
+    $doc.LoadXml($xml)
+    $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+    [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show(
+        [Windows.UI.Notifications.ToastNotification]::new($doc))
+}
+
+# Skickar till mobilen om state\mobil.json finns, till exempel { "Url": "https://ntfy.sh/<ämne>" }.
+# Bara vad som ändrats skickas, inte värdena (sökvägar och kommandon stannar på datorn).
+# Returnerar $true om meddelandet gick iväg.
+function Send-Mobil([string[]]$Rader, [string]$Prioritet = 'high', [string]$Tagg = 'rotating_light') {
+    $fil = Join-Path $StateDir 'mobil.json'
+    if (-not (Test-Path $fil)) { return $false }
+    try {
+        $cfg = Get-Content $fil -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (-not $cfg.Url) { return $false }
+        $visa = @($Rader | Select-Object -First 8)
+        if ($Rader.Count -gt 8) { $visa += "+ $($Rader.Count - 8) till" }
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $kropp = [Text.Encoding]::UTF8.GetBytes(($visa -join "`n"))
+        Invoke-RestMethod -Uri $cfg.Url -Method Post -Body $kropp -ContentType 'text/plain; charset=utf-8' `
+            -Headers @{ Title = "Datorvakt $env:COMPUTERNAME"; Priority = $Prioritet; Tags = $Tagg } -TimeoutSec 15 | Out-Null
+        return $true
+    }
+    catch {
+        Write-Fel "Mobilnotisen kunde inte skickas: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# ---------- Körning ----------
+
+if ($Lockbete -or $Stold) {
+    # Stöldvakten: ta reda på vad det är för fil, och släpp igenom de program som får läsa den.
+    $vad = ''
+    $tillatna = @()
+    if ($Stold) {
+        $stoldFil = Join-Path $StateDir 'stoldvakt.json'
+        if (Test-Path $stoldFil) {
+            try {
+                $sc = Get-Content $stoldFil -Raw -Encoding UTF8 | ConvertFrom-Json
+                $tillatna = @($sc.Tillatna | Where-Object { $_ })
+                foreach ($f in @($sc.Filer)) { if ($f.Sokvag -and $LockFil -eq $f.Sokvag) { $vad = "$($f.Vad)" } }
+                foreach ($m in @($sc.Mappar)) {
+                    if ($m.Sokvag -and $LockFil.StartsWith("$($m.Sokvag)\", [StringComparison]::OrdinalIgnoreCase)) { $vad = "$($m.Vad)" }
+                }
+            }
+            catch { Write-Fel "Stöldvaktens inställningar gick inte att läsa: $($_.Exception.Message)" }
+        }
+        if (-not $vad) {
+            # Händelsen gällde en fil som stöldvakten inte bevakar.
+            if (-not $Simulera) { return }
+            $vad = 'sparade inloggningar i webbläsaren'
+        }
+        foreach ($m in $tillatna) { if ($LockProgram -like $m) { return } }
+    }
+
+    # Program som läser alla filer som en del av sitt vanliga arbete. Hela sökvägen jämförs,
+    # så att ett annat program inte slipper undan genom att heta likadant.
+    $tysta = @(
+        "$env:SystemRoot\explorer.exe"
+        "$env:SystemRoot\System32\SearchProtocolHost.exe"
+        "$env:SystemRoot\System32\SearchIndexer.exe"
+        "$env:SystemRoot\System32\SearchFilterHost.exe"
+        "$env:ProgramFiles\Windows Defender\MsMpEng.exe"
+        "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MsMpEng.exe"
+        "$env:ProgramFiles\Microsoft OneDrive\OneDrive.exe"
+        "$env:ProgramFiles\Microsoft OneDrive\*\FileCoAuth.exe"
+        "$env:LOCALAPPDATA\Microsoft\OneDrive\OneDrive.exe"
+    )
+    foreach ($m in $tysta) { if ($LockProgram -like $m) { return } }
+
+    # Ett program som läser en fil ger flera händelser i rad. Samma fil och program larmar högst var tionde minut.
+    $senastFil = Join-Path $StateDir 'lockbete-senast.json'
+    $senast = @{}
+    if (Test-Path $senastFil) {
+        try {
+            $o = Get-Content $senastFil -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($p in $o.PSObject.Properties) { $senast[$p.Name] = "$($p.Value)" }
+        }
+        catch { }
+    }
+    $nyckel = "$LockProgram|$LockFil".ToLower()
+    if (-not $Simulera -and $senast.ContainsKey($nyckel) -and ((Get-Date) - [datetime]$senast[$nyckel]).TotalMinutes -lt 10) { return }
+    $senast[$nyckel] = (Get-Date).ToString('s')
+    # Gamla poster rensas, så att filen inte växer.
+    foreach ($k in @($senast.Keys)) { if (((Get-Date) - [datetime]$senast[$k]).TotalDays -gt 1) { $senast.Remove($k) } }
+    $senast | ConvertTo-Json | Set-Content -Path $senastFil -Encoding UTF8
+
+    $filnamn  = if ($LockFil) { Split-Path $LockFil -Leaf } else { 'okänd fil' }
+    $progNamn = if ($LockProgram) { Split-Path $LockProgram -Leaf } else { 'okänt program' }
+    $test = if ($Simulera) { @('TEST, inget har hänt på riktigt.') } else { @() }
+    if ($Stold) {
+        $rad = "STÖLDVARNING: programmet $progNamn läste $vad"
+        Write-Logg "$rad ($LockProgram läste $LockFil)"
+        $titel = if ($Simulera) { 'Datorvakt TEST: stöldvarning' } else { 'Datorvakt: stöldvarning' }
+        Show-Larm $titel ($test + @($rad, 'Bara webbläsaren själv ska läsa den filen. Känner du inte igen programmet kan det vara ett stöldprogram.'))
+        [void](Send-Mobil ($test + @($rad, 'Känner du inte igen programmet: koppla bort datorn från nätet och logga ut alla enheter i kontona från mobilen.')) 'urgent' 'rotating_light')
+        if (-not $Simulera) { [void](Update-Status 1) }
+        return
+    }
+    $rad = "LOCKBETE: filen $filnamn lästes av programmet $progNamn"
+    Write-Logg "$rad ($LockProgram läste $LockFil)"
+    $titel = if ($Simulera) { 'Datorvakt TEST: lockbetet rördes' } else { 'Datorvakt: lockbetet rördes' }
+    Show-Larm $titel ($test + @($rad, 'Öppnade du inte filen själv kan någon vara inne på datorn.'))
+    [void](Send-Mobil ($test + @($rad, 'Var det inte du: koppla bort datorn från nätet och byt lösenord från en annan enhet.')) 'urgent' 'rotating_light')
+    if (-not $Simulera) { [void](Update-Status 1) }
+    return
+}
+
+if ($TestaLarm) {
+    Show-Larm 'Datorvakt: provlarm' @('Så här ser ett larm ut.', 'Klicka för att öppna loggen.')
+    $mobil = Send-Mobil @('Provlarm: så här ser ett larm ut.')
+    Write-Logg "Provlarm skickat$(if ($mobil) { ' (även till mobilen)' })"
+    "Provlarm skickat. Mobilen: $(if ($mobil) { 'skickat' } else { 'inte skickat (inte inställd eller fel, se state\fel.log)' })"
+    return
+}
+
+$bas = Read-Baslinje
+$forsta = ($bas.Count -eq 0)
+$nu = @{}
+$nyaDelar = @{}   # bevakningar som inte fanns i utgångsläget: tas in tyst första gången
+foreach ($prefix in $Insamlare.Keys) {
+    $fanns = [bool]($bas.Keys | Where-Object { $_.StartsWith($prefix) } | Select-Object -First 1)
+    try {
+        $del = & $Insamlare[$prefix]
+        foreach ($k in $del.Keys) { $nu[$k] = "$($del[$k])" }
+        if (-not $fanns -and -not $forsta -and $del.Count -gt 0) { $nyaDelar[$prefix] = $del.Count }
+    }
+    catch {
+        # Kan en del inte läsas behålls det gamla läget för den delen, så att felet inte ger falsklarm.
+        Write-Fel "Kunde inte läsa av $($DelNamn[$prefix]): $($_.Exception.Message)"
+        foreach ($k in $bas.Keys) { if ($k.StartsWith($prefix)) { $nu[$k] = $bas[$k] } }
+    }
+}
+
+if ($Simulera) {
+    # Övning: lägg påhittade ändringar ovanpå det riktiga nuläget. De liknar intrånget på laptopen 2026-12-04.
+    $falsk = Join-Path $env:LOCALAPPDATA 'Samsung\SSD Health Monitor'
+    $nu['defender/RealTimeProtectionEnabled'] = 'False'
+    $nu["defender/undantag/ExclusionPath/$falsk"] = 'finns'
+    $nu['skriptvärd/Avstängd'] = 'False'
+    $nu['autostart/HKCU-Run/SSD Health Monitor'] = "wscript.exe `"$falsk\FinancialReporting.wsf`""
+    $nu['schemalagt/\Samsung SSD Health Check'] = "wscript.exe `"$falsk\FinancialReporting.wsf`""
+    $nu["admin/$env:COMPUTERNAME\support"] = 'medlem'
+    $nu['konto/support'] = 'aktivt'
+    $nu['port/4444/wscript'] = 'lyssnar'
+    $nu['hot/{TEST}'] = "$((Get-Date).ToString('s')) file:_$falsk\FinancialReporting.wsf"
+    $nu['proxy/Påslagen'] = 'True'
+    $nu['proxy/Server'] = '185.0.2.10:8080'
+    $nu['rotcert/användare/0000000000000000000000000000000000000000'] = 'CN=Samsung Trust Services'
+    $nu['tillägg/Chrome/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'] = 'SSD Health Helper'
+    $nyaDelar = @{}
+    $Init = $false
+}
+
+if ($Init -or $forsta) {
+    Save-Baslinje $nu
+    Write-Logg "Utgångsläge sparat ($($nu.Count) punkter bevakas)"
+    [void](Update-Status 0)
+    "Utgångsläge sparat: $($nu.Count) punkter."
+    return
+}
+
+foreach ($prefix in $nyaDelar.Keys) {
+    Write-Logg "Ny bevakning: $($DelNamn[$prefix]) ($($nyaDelar[$prefix]) punkter). Det som redan finns räknas som utgångsläge."
+}
+
+$larm = New-Object System.Collections.Generic.List[string]
+$kort = New-Object System.Collections.Generic.List[string]   # samma larm utan detaljer, för mobilen
+$andrade = @{}
+
+foreach ($k in ($nu.Keys | Sort-Object)) {
+    if (-not $bas.ContainsKey($k)) {
+        if ($nyaDelar.Keys | Where-Object { $k.StartsWith($_) }) { continue }
+        $h = Format-Handelse 'Nytt' $k $null $nu[$k]
+    }
+    elseif ($bas[$k] -ne $nu[$k]) { $h = Format-Handelse 'Ändrat' $k $bas[$k] $nu[$k] }
+    else { continue }
+    $andrade[$k] = $true
+    $larm.Add($h.Text)
+    $kort.Add($h.Kort)
+    Write-Logg $h.Text
+}
+
+foreach ($k in @($bas.Keys)) {
+    if ($nu.ContainsKey($k)) { continue }
+    if ($Klibbiga | Where-Object { $k.StartsWith($_) }) { $nu[$k] = $bas[$k] }
+    else { Write-Logg (Format-Handelse 'Borta' $k $bas[$k] $null).Text }   # loggas men larmar inte
+}
+
+# Kritiska lägen: larmar vid varje körning tills de är åtgärdade.
+$kritiskaNu = New-Object System.Collections.Generic.List[string]
+foreach ($k in $Kritiska.Keys) {
+    if ($nu.ContainsKey($k) -and $nu[$k] -ne $Kritiska[$k]) { $kritiskaNu.Add($k) }
+}
+if (Test-Path $HardadFil) {
+    foreach ($k in $KritiskaEfterHardning.Keys) {
+        if ($nu.ContainsKey($k) -and $nu[$k] -ne $KritiskaEfterHardning[$k]) { $kritiskaNu.Add($k) }
+    }
+    foreach ($id in $RegelNamn.Keys) {
+        $k = "defender/regel/$id"
+        if (-not $nu.ContainsKey($k) -or $nu[$k] -eq '0') { $kritiskaNu.Add($k) }
+    }
+}
+$kritiskaNu.Reverse()
+foreach ($k in $kritiskaNu) {
+    $rad = Get-KritiskText $k
+    # Ändringen är redan loggad första gången; därefter loggas påminnelsen vid varje körning.
+    if (-not $andrade.ContainsKey($k)) { Write-Logg $rad }
+    $larm.Insert(0, $rad)
+    $kort.Insert(0, $rad)
+}
+
+if ($Simulera) {
+    # Övningen sparar inget, så nästa riktiga körning jämför mot det riktiga utgångsläget.
+    Show-Larm "Datorvakt TEST: $($larm.Count) ändringar" $larm.ToArray()
+    [void](Send-Mobil (@('TEST, inget har hänt på riktigt.') + $kort.ToArray()))
+    Write-Logg 'Övningen är slut. Inget av ovanstående har hänt på riktigt.'
+    $larm
+    return
+}
+
+Save-Baslinje $nu
+$idag = Update-Status $larm.Count
+
+if ($larm.Count -gt 0) {
+    Show-Larm "Datorvakt: $($larm.Count) ändring$(if ($larm.Count -ne 1) { 'ar' })" $larm.ToArray()
+    [void](Send-Mobil $kort.ToArray())
+    $larm
+}
+else {
+    'Inga ändringar.'
+}
+
+if ($Livstecken) {
+    # Dagligt livstecken: uteblir det en dag datorn varit på har larmet slutat gå.
+    $rad = "Larmet går. $($nu.Count) punkter bevakas. Larm i dag: $idag."
+    [void](Send-Mobil @($rad) 'low' 'white_check_mark')
+}
