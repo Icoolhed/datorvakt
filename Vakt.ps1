@@ -112,6 +112,33 @@ function Get-RegelLage($v) {
     switch ("$v") { '0' { 'av' } '1' { 'blockerar' } '2' { 'loggar bara' } '6' { 'varnar' } default { "$v" } }
 }
 
+# Plockar ut programmets namn ur en startrad och säger i ord var det ligger, utan att visa hela sökvägen.
+function Get-StartProgram([string]$Rad) {
+    $fil = ''; $butik = $false
+    if ($Rad -match '^PackagedCWALauncher\.exe\s+\S+\s+"([^"]+)"') { $fil = $Matches[1]; $butik = $true }
+    elseif ($Rad -match '^"([^"]+)"') { $fil = $Matches[1] }
+    elseif ($Rad -match '^(.+?\.(exe|cmd|bat|com|scr|ps1|vbs|js|wsf))(\s|$)') { $fil = $Matches[1] }
+    else { $fil = ($Rad -split '\s+')[0] }
+    $fil = [Environment]::ExpandEnvironmentVariables($fil)
+    $namn = ($fil -split '[\\/]')[-1]
+    if (-not $namn) { $namn = 'okänt program' }
+    # Ett skriptprogram är bara ett verktyg. Det som spelar roll är vilken fil det kör och var den ligger.
+    if ($namn -match '^(wscript|cscript|powershell|pwsh|cmd|mshta|rundll32|regsvr32)(\.exe)?$') {
+        $rest = $Rad.Substring([Math]::Min($Rad.Length, $Rad.IndexOf($Matches[0]) + $Matches[0].Length))
+        $mal = if ($rest -match '"([^"]*\\[^"]*)"') { $Matches[1] } elseif ($rest -match '(\S*\\\S+)') { $Matches[1] } else { '' }
+        if ($mal) { $fil = [Environment]::ExpandEnvironmentVariables($mal); $namn = "$namn som kör $(($fil -split '[\\/]')[-1])" }
+    }
+    $plats =
+        if ($butik -or $fil -like '*\WindowsApps\*') { 'app från Microsoft Store' }
+        elseif ($fil -notmatch '[\\/]') { '' }
+        elseif ($fil -match '\\(Temp|Tmp|Downloads|Hämtade filer)\\' -or $fil -like '*\Users\Public\*') { 'ligger i en tillfällig mapp, det är ovanligt' }
+        elseif ($fil -like "$env:SystemRoot\*") { 'del av Windows' }
+        elseif ($fil -like "$env:ProgramFiles\*" -or $fil -like "${env:ProgramFiles(x86)}\*") { 'installerat program' }
+        elseif ($fil -like '*\Users\*' -or $fil -like '%*') { 'ligger i användarmappen' }
+        else { 'ligger på en annan plats' }
+    [pscustomobject]@{ Namn = $namn; Plats = $plats }
+}
+
 # Gör en ändring till en vanlig mening. Text = hela meningen (logg och notis på datorn),
 # Kort = samma utan sökvägar och kommandon (skickas till mobilen).
 function Format-Handelse([string]$Typ, [string]$K, $Gammalt, $Nytt) {
@@ -172,8 +199,21 @@ function Format-Handelse([string]$Typ, [string]$K, $Gammalt, $Nytt) {
             $t = Valj "$sist började lyssna på nätverket$p" "$sist lyssnar på nätverket$p" "$sist lyssnar inte längre på nätverket$p"
         }
         'autostart' {
-            $t = Valj "Nytt program startar automatiskt: $sist" "Autostarten för $sist ändrades" "$sist startar inte längre automatiskt"
             $d = $detalj
+            if ($delar[1] -in 'Startup', 'CommonStartup') {
+                $t = Valj "Ny fil i autostartmappen: $sist" "Filen $sist i autostartmappen ändrades" "Filen $sist finns inte längre i autostartmappen"
+            }
+            else {
+                # Säg vilket program det gäller och var det ligger, i stället för namnet på posten i registret.
+                $p = Get-StartProgram $(if ($Typ -eq 'Borta') { $Gammalt } else { $Nytt })
+                $vad = if ($p.Plats) { "$($p.Namn) ($($p.Plats))" } else { $p.Namn }
+                if ($sist -like 'Application Restart #*') {
+                    $t = Valj "Windows öppnar $vad igen efter omstarten" "Windows öppnar $vad igen efter omstarten" "Windows har öppnat $($p.Namn) igen efter omstarten"
+                }
+                else {
+                    $t = Valj "Nytt program startar automatiskt: $vad" "Autostarten $sist pekar nu på $vad" "$($p.Namn) startar inte längre automatiskt"
+                }
+            }
         }
         'schemalagt' {
             $u = $namn.TrimStart('\')
