@@ -327,6 +327,12 @@ $Insamlare['port/'] = {
     $h
 }
 
+$StadareEfterUppdatering = @(
+    '^"C:\\Program Files \(x86\)\\Microsoft\\Edge\\Application\\\d+(\.\d+){3}\\Installer\\setup\.exe" --msedge --channel=stable --delete-old-versions --system-level( --verbose-logging)? --on-logon$'
+    '^C:\\WINDOWS\\system32\\cmd\.exe /q /c del /q "C:\\Program Files\\Microsoft OneDrive\\(StandaloneUpdater|Update)\\OneDriveSetup\.exe"$'
+    '^C:\\WINDOWS\\system32\\cmd\.exe /q /c del /q "C:\\Users\\[^\\"]+\\AppData\\Local\\Microsoft\\OneDrive\\(StandaloneUpdater|Update)\\OneDriveSetup\.exe"$'
+)
+
 $Insamlare['autostart/'] = {
     $h = @{}
     $nycklar = @(
@@ -340,7 +346,13 @@ $Insamlare['autostart/'] = {
         if (-not (Test-Path $k)) { continue }
         $kort = $k -replace '^(HK..):\\SOFTWARE\\(WOW6432Node\\)?Microsoft\\Windows\\CurrentVersion\\', '$1-$2' -replace '\\', ''
         (Get-Item $k).GetValueNames() | Where-Object { $_ } | ForEach-Object {
-            $h["autostart/$kort/$_"] = "$((Get-Item $k).GetValue($_, $null, 'DoNotExpandEnvironmentNames'))"
+            $v = "$((Get-Item $k).GetValue($_, $null, 'DoNotExpandEnvironmentNames'))"
+            # Edge och OneDrive lägger en engångsstädare här efter varje uppdatering. Den hoppas över,
+            # men bara när hela raden är exakt den väntade och pekar på programmens riktiga mappar.
+            if ($kort -like '*RunOnce') {
+                foreach ($m in $StadareEfterUppdatering) { if ($v -match $m) { return } }
+            }
+            $h["autostart/$kort/$_"] = $v
         }
     }
     foreach ($mapp in 'Startup', 'CommonStartup') {
