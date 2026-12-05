@@ -121,6 +121,9 @@ function Get-RegelLage($v) {
     switch ("$v") { '0' { 'av' } '1' { 'blockerar' } '2' { 'loggar bara' } '6' { 'varnar' } default { "$v" } }
 }
 
+# Sätter citattecken runt ett namn, så att det syns var namnet börjar och slutar i en mening.
+function Q([string]$s) { '"' + $s + '"' }
+
 # Plockar ut programmets namn ur en startrad och säger i ord var det ligger, utan att visa hela sökvägen.
 function Get-StartProgram([string]$Rad) {
     $fil = ''; $butik = $false
@@ -130,12 +133,17 @@ function Get-StartProgram([string]$Rad) {
     else { $fil = ($Rad -split '\s+')[0] }
     $fil = [Environment]::ExpandEnvironmentVariables($fil)
     $namn = ($fil -split '[\\/]')[-1]
+    $visa = if ($namn) { Q $namn } else { 'ett okänt program' }
     if (-not $namn) { $namn = 'okänt program' }
     # Ett skriptprogram är bara ett verktyg. Det som spelar roll är vilken fil det kör och var den ligger.
     if ($namn -match '^(wscript|cscript|powershell|pwsh|cmd|mshta|rundll32|regsvr32|conhost)(\.exe)?$') {
         $rest = $Rad.Substring([Math]::Min($Rad.Length, $Rad.IndexOf($Matches[0]) + $Matches[0].Length))
         $mal = if ($rest -match '"([^"]*\\[^"]*)"') { $Matches[1] } elseif ($rest -match '(\S*\\\S+)') { $Matches[1] } else { '' }
-        if ($mal) { $fil = [Environment]::ExpandEnvironmentVariables($mal); $namn = "$(($fil -split '[\\/]')[-1]) via $namn" }
+        if ($mal) {
+            $fil = [Environment]::ExpandEnvironmentVariables($mal)
+            $visa = "$(Q (($fil -split '[\\/]')[-1])) via $(Q $namn)"
+            $namn = "$(($fil -split '[\\/]')[-1]) via $namn"
+        }
     }
     $plats =
         if ($butik -or $fil -like '*\WindowsApps\*') { 'app från Microsoft Store' }
@@ -145,7 +153,7 @@ function Get-StartProgram([string]$Rad) {
         elseif ($fil -like "$env:ProgramFiles\*" -or $fil -like "${env:ProgramFiles(x86)}\*") { 'installerat program' }
         elseif ($fil -like '*\Users\*' -or $fil -like '%*') { 'ligger i användarmappen' }
         else { 'ligger på en annan plats' }
-    [pscustomobject]@{ Namn = $namn; Plats = $plats }
+    [pscustomobject]@{ Namn = $namn; Visa = $visa; Plats = $plats }
 }
 
 # Gör en ändring till en vanlig mening. Text = hela meningen (logg och notis på datorn),
@@ -164,9 +172,9 @@ function Format-Handelse([string]$Typ, [string]$K, $Gammalt, $Nytt) {
         'defender' {
             if ($namn -like 'regel/*') {
                 $n = if ($RegelNamn.ContainsKey($sist)) { $RegelNamn[$sist] } else { $sist }
-                $t = Valj "Defender-regeln '$n' är nu: $(Get-RegelLage $Nytt)" `
-                          "Defender-regeln '$n' ändrades från $(Get-RegelLage $Gammalt) till $(Get-RegelLage $Nytt)" `
-                          "Defender-regeln '$n' togs bort (var: $(Get-RegelLage $Gammalt))"
+                $t = Valj "Defender-regeln $(Q $n) är nu: $(Get-RegelLage $Nytt)" `
+                          "Defender-regeln $(Q $n) ändrades från $(Get-RegelLage $Gammalt) till $(Get-RegelLage $Nytt)" `
+                          "Defender-regeln $(Q $n) togs bort (var: $(Get-RegelLage $Gammalt))"
             }
             elseif ($namn -like 'undantag/*') {
                 $sak = switch ($delar[2]) { 'ExclusionPath' { 'en mapp eller fil' } 'ExclusionProcess' { 'ett program' } 'ExclusionExtension' { 'en filtyp' } default { 'något' } }
@@ -189,7 +197,7 @@ function Format-Handelse([string]$Typ, [string]$K, $Gammalt, $Nytt) {
         }
         'uac' {
             $n = if ($UacNamn.ContainsKey($namn)) { $UacNamn[$namn] } else { "UAC-inställningen $namn" }
-            $t = Valj "$n är inställd på: $(Get-UacVarde $namn $Nytt)" "$n ändrades från '$(Get-UacVarde $namn $Gammalt)' till '$(Get-UacVarde $namn $Nytt)'" "$n rapporteras inte längre"
+            $t = Valj "$n är inställd på: $(Get-UacVarde $namn $Nytt)" "$n ändrades från $(Q (Get-UacVarde $namn $Gammalt)) till $(Q (Get-UacVarde $namn $Nytt))" "$n rapporteras inte längre"
         }
         'fjärrskrivbord' {
             $t = if ($Typ -eq 'Borta') { 'Fjärrskrivbord rapporteras inte längre' }
@@ -202,27 +210,27 @@ function Format-Handelse([string]$Typ, [string]$K, $Gammalt, $Nytt) {
                  elseif ("$Nytt" -eq 'True') { 'Windows Script Host är avstängd (så ska det vara)' }
                  else { 'Windows Script Host är påslagen (kan köra .vbs- och .wsf-skript)' }
         }
-        'admin' { $t = Valj "Nytt administratörskonto: $namn" "Administratörskontot $namn ändrades" "$namn är inte längre administratör" }
-        'konto' { $t = Valj "Nytt användarkonto: $namn ($Nytt)" "Kontot $namn ändrades från $Gammalt till $Nytt" "Kontot $namn togs bort" }
+        'admin' { $t = Valj "Nytt administratörskonto: $(Q $namn)" "Administratörskontot $(Q $namn) ändrades" "Kontot $(Q $namn) är inte längre administratör" }
+        'konto' { $t = Valj "Nytt användarkonto: $(Q $namn) ($Nytt)" "Kontot $(Q $namn) ändrades från $Gammalt till $Nytt" "Kontot $(Q $namn) togs bort" }
         'port' {
             $p = if ($delar[1] -eq 'dynamisk') { '' } else { " (port $($delar[1]))" }
-            $prog = if ($sist -match '^pid\d+$') { 'Ett program som redan har avslutats' } else { "Programmet $sist" }
+            $prog = if ($sist -match '^pid\d+$') { 'Ett program som redan har avslutats' } else { "Programmet $(Q $sist)" }
             $t = Valj "$prog tar nu emot anslutningar från nätverket$p" "$prog tar emot anslutningar från nätverket$p" "$prog tar inte längre emot anslutningar från nätverket$p"
         }
         'autostart' {
             $d = $detalj
             if ($delar[1] -in 'Startup', 'CommonStartup') {
-                $t = Valj "Ny fil i autostartmappen: $sist" "Filen $sist i autostartmappen ändrades" "Filen $sist finns inte längre i autostartmappen"
+                $t = Valj "Ny fil i autostartmappen: $(Q $sist)" "Filen $(Q $sist) i autostartmappen ändrades" "Filen $(Q $sist) finns inte längre i autostartmappen"
             }
             else {
                 # Säg vilket program det gäller och var det ligger, i stället för namnet på posten i registret.
                 $p = Get-StartProgram $(if ($Typ -eq 'Borta') { $Gammalt } else { $Nytt })
-                $vad = if ($p.Plats) { "$($p.Namn) ($($p.Plats))" } else { $p.Namn }
+                $vad = if ($p.Plats) { "$($p.Visa) ($($p.Plats))" } else { $p.Visa }
                 if ($sist -like 'Application Restart #*') {
-                    $t = Valj "Windows öppnar $vad igen efter omstarten" "Windows öppnar $vad igen efter omstarten" "Windows har öppnat $($p.Namn) igen efter omstarten"
+                    $t = Valj "Windows öppnar $vad igen efter omstarten" "Windows öppnar $vad igen efter omstarten" "Windows har öppnat $($p.Visa) igen efter omstarten"
                 }
                 else {
-                    $t = Valj "Nytt program startar automatiskt: $vad" "Autostarten $sist pekar nu på $vad" "$($p.Namn) startar inte längre automatiskt"
+                    $t = Valj "Nytt program startar automatiskt: $vad" "Autostarten $(Q $sist) pekar nu på $vad" "Programmet $($p.Visa) startar inte längre automatiskt"
                 }
             }
         }
@@ -231,14 +239,15 @@ function Format-Handelse([string]$Typ, [string]$K, $Gammalt, $Nytt) {
             $led = @($namn.TrimStart('\').Split('\') | Where-Object { $_ -and $_ -notmatch '^S-1-\d+(-\d+)+$' })
             $u = $led[-1] -replace '[-_ ]?\{[0-9A-Fa-f-]{36}\}', ''
             if (-not $u) { $u = $led[-1] }
-            if ($led.Count -gt 1) { $u = "$u i mappen $($led[0..($led.Count - 2)] -join '\')" }
+            $u = Q $u
+            if ($led.Count -gt 1) { $u = "$u i mappen $(Q ($led[0..($led.Count - 2)] -join '\'))" }
             $rad = if ($Typ -eq 'Borta') { "$Gammalt" } else { "$Nytt" }
             $avNu = $rad.StartsWith('(avstängd)')
             $steg = @(($rad -replace '^\(avstängd\) ?', '') -split ' \| ' | Where-Object { $_ })
             $vad = if ($steg.Count -eq 0) { 'en inbyggd funktion i Windows' }
                    else {
                        $p = Get-StartProgram $steg[0]
-                       $v = if ($p.Plats) { "$($p.Namn) ($($p.Plats))" } else { $p.Namn }
+                       $v = if ($p.Plats) { "$($p.Visa) ($($p.Plats))" } else { $p.Visa }
                        if ($steg.Count -gt 1) { "$v och $($steg.Count - 1) program till" } else { $v }
                    }
             $baraAvPa = $Typ -eq 'Ändrat' -and (("$Gammalt" -replace '^\(avstängd\) ?', '') -eq ("$Nytt" -replace '^\(avstängd\) ?', ''))
@@ -250,13 +259,13 @@ function Format-Handelse([string]$Typ, [string]$K, $Gammalt, $Nytt) {
             $d = if ($steg.Count -eq 0) { $null } else { $detalj }
         }
         'tjänst' {
-            $visn = $namn
+            $visn = Q $namn
             $tj = Get-Service -Name $namn -ErrorAction SilentlyContinue
             if ($tj -and $tj.DisplayName -and $tj.DisplayName -ne $namn) {
-                $visn = if ($tj.DisplayName -like "*($namn)*") { $tj.DisplayName } else { "$($tj.DisplayName) ($namn)" }
+                $visn = if ($tj.DisplayName -like "*($namn)*") { Q $tj.DisplayName } else { "$(Q $tj.DisplayName) ($namn)" }
             }
             $p = Get-StartProgram $(if ($Typ -eq 'Borta') { "$Gammalt" } else { "$Nytt" })
-            $vad = if ($p.Plats) { "$($p.Namn) ($($p.Plats))" } else { $p.Namn }
+            $vad = if ($p.Plats) { "$($p.Visa) ($($p.Plats))" } else { $p.Visa }
             $t = if ($Typ -eq 'Borta') { "Tjänsten $visn startar inte längre automatiskt" }
                  elseif ($Typ -eq 'Nytt') { "Ny tjänst som startar automatiskt: $visn. Den kör $vad" }
                  else {
@@ -283,25 +292,27 @@ function Format-Handelse([string]$Typ, [string]$K, $Gammalt, $Nytt) {
             }
         }
         'dns' {
-            $t = Valj "Nätverkskortet $namn använder nu en fast DNS-server: $Nytt (den avgör vart webbadresser leder)" "Nätverkskortet $namn har bytt fast DNS-server till $Nytt (den avgör vart webbadresser leder)" "Den fasta DNS-servern på nätverkskortet $namn togs bort"
+            $t = Valj "Nätverkskortet $(Q $namn) använder nu en fast DNS-server: $Nytt (den avgör vart webbadresser leder)" "Nätverkskortet $(Q $namn) har bytt fast DNS-server till $Nytt (den avgör vart webbadresser leder)" "Den fasta DNS-servern på nätverkskortet $(Q $namn) togs bort"
             if ($Typ -ne 'Nytt') { $d = "(tidigare: $Gammalt)" }
         }
         'rotcert' {
             $amne = if ($Typ -eq 'Borta') { "$Gammalt" } else { "$Nytt" }
             $cn = if ($amne -match 'CN=("[^"]+"|[^,]+)') { $Matches[1].Trim('"') } elseif ($amne -match 'O=("[^"]+"|[^,]+)') { $Matches[1].Trim('"') } else { 'utan namn' }
+            $cn = Q $cn
             $t = Valj "Nytt rotcertifikat installerat, utfärdat av $cn (kan användas för att läsa krypterad trafik)" "Rotcertifikatet från $cn ändrades" "Rotcertifikatet från $cn togs bort"
             $d = $detalj
         }
         'tillägg' {
             $v = if ($Typ -eq 'Borta') { $Gammalt } else { $Nytt }
-            $t = Valj "Nytt webbläsartillägg i $($delar[1]): $v" "Tillägget $v i $($delar[1]) bytte namn (tidigare: $Gammalt)" "Tillägget $v togs bort ur $($delar[1])"
+            $t = Valj "Nytt webbläsartillägg i $($delar[1]): $(Q $v)" "Tillägget $(Q $v) i $($delar[1]) bytte namn (tidigare: $(Q $Gammalt))" "Tillägget $(Q $v) togs bort ur $($delar[1])"
         }
         'tailscale' {
-            $t = Valj "Ny enhet i Tailscale-nätet: $namn" "Enheten $namn i Tailscale-nätet ändrades" "Enheten $namn finns inte längre i Tailscale-nätet"
+            $t = Valj "Ny enhet i Tailscale-nätet: $(Q $namn)" "Enheten $(Q $namn) i Tailscale-nätet ändrades" "Enheten $(Q $namn) finns inte längre i Tailscale-nätet"
             $d = $detalj
         }
         'brandregel' {
             $kortnamn = if ($namn -like '*\*') { Split-Path $namn -Leaf } else { $namn -replace '^regel: ', '' }
+            $kortnamn = Q $kortnamn
             $t = Valj "Ny brandväggsregel släpper in trafik till $kortnamn" "Brandväggsregeln för $kortnamn ändrades" "Brandväggsregeln för $kortnamn togs bort"
             if ($namn -like '*\*') { $d = if ($Typ -eq 'Borta') { "($namn)" } else { $namn } }
         }
@@ -317,7 +328,7 @@ function Get-KritiskText([string]$K) {
         'defender' {
             if ($namn -like 'regel/*') {
                 $id = $K.Split('/')[-1]
-                "KRITISKT: Defender-regeln '$($RegelNamn[$id])' är avstängd"
+                "KRITISKT: Defender-regeln $(Q $RegelNamn[$id]) är avstängd"
             }
             else { "KRITISKT: $($DefNamn[$namn]) är av" }
         }
