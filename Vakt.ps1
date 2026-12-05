@@ -124,6 +124,54 @@ function Get-RegelLage($v) {
 # Sätter citattecken runt ett namn, så att det syns var namnet börjar och slutar i en mening.
 function Q([string]$s) { '"' + $s + '"' }
 
+# Säger om ett rotcertifikat finns i Microsofts lista över betrodda certifikat: 'ja', 'nej' eller 'okänt'.
+# Windows hämtar sådana certifikat själv när en webbplats behöver dem, så de flesta nya är ofarliga.
+# Listan hämtas från Windows Update med certutil och sparas i state\ms-rotlista.json i sju dagar.
+$script:MsRotlista = $null
+function Get-MsRotlista([switch]$Ny) {
+    $fil = Join-Path $StateDir 'ms-rotlista.json'
+    if (-not $Ny) {
+        if ($script:MsRotlista) { return $script:MsRotlista }
+        try {
+            if (Test-Path $fil) {
+                $o = Get-Content $fil -Raw -Encoding UTF8 | ConvertFrom-Json
+                if (((Get-Date) - [datetime]$o.Hamtad).TotalDays -lt 7 -and @($o.Fingeravtryck).Count -gt 100) {
+                    $script:MsRotlista = $o; return $o
+                }
+            }
+        } catch { }
+    }
+    $sst = Join-Path $StateDir 'ms-rotlista.sst'
+    try {
+        & certutil.exe -generateSSTFromWU $sst 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $sst)) { throw "certutil gav kod $LASTEXITCODE" }
+        $c = New-Object Security.Cryptography.X509Certificates.X509Certificate2Collection
+        $c.Import($sst)
+        if ($c.Count -lt 100) { throw "listan innehöll bara $($c.Count) certifikat" }
+        $o = [pscustomobject]@{ Hamtad = (Get-Date).ToString('s'); Fingeravtryck = @($c | ForEach-Object { $_.Thumbprint }) }
+        $o | ConvertTo-Json | Set-Content -Path $fil -Encoding UTF8
+        $script:MsRotlista = $o
+        return $o
+    } catch {
+        Write-Fel "Microsofts lista över rotcertifikat gick inte att hämta: $($_.Exception.Message)"
+        return $null
+    } finally {
+        Remove-Item $sst -Force -ErrorAction SilentlyContinue
+    }
+}
+function Test-MsRot([string]$Fingeravtryck) {
+    $l = Get-MsRotlista
+    if (-not $l) { return 'okänt' }
+    if (@($l.Fingeravtryck) -contains $Fingeravtryck) { return 'ja' }
+    # Finns det inte i en sparad lista kan listan vara för gammal. Hämta en färsk innan svaret blir nej.
+    if (((Get-Date) - [datetime]$l.Hamtad).TotalMinutes -gt 10) {
+        $l = Get-MsRotlista -Ny
+        if (-not $l) { return 'okänt' }
+        if (@($l.Fingeravtryck) -contains $Fingeravtryck) { return 'ja' }
+    }
+    'nej'
+}
+
 # Plockar ut programmets namn ur en startrad och säger i ord var det ligger, utan att visa hela sökvägen.
 function Get-StartProgram([string]$Rad) {
     $fil = ''; $butik = $false
@@ -300,8 +348,13 @@ function Format-Handelse([string]$Typ, [string]$K, $Gammalt, $Nytt) {
             $amne = if ($Typ -eq 'Borta') { "$Gammalt" } else { "$Nytt" }
             $cn = if ($amne -match 'CN=("[^"]+"|[^,]+)') { $Matches[1].Trim('"') } elseif ($amne -match 'O=("[^"]+"|[^,]+)') { $Matches[1].Trim('"') } else { 'utan namn' }
             $cn = Q $cn
-            $t = Valj "Nytt rotcertifikat installerat, utfärdat av $cn (kan användas för att läsa krypterad trafik)" "Rotcertifikatet från $cn ändrades" "Rotcertifikatet från $cn togs bort"
-            $d = $detalj
+            $nyRot = switch ($(if ($Typ -eq 'Nytt') { Test-MsRot $sist } else { '' })) {
+                'ja'    { "Nytt rotcertifikat från $cn. Det finns i Microsofts lista över betrodda certifikat, så Windows har troligen hämtat det själv" }
+                'nej'   { "Nytt rotcertifikat från $cn som INTE finns i Microsofts lista över betrodda certifikat (kan användas för att läsa krypterad trafik)" }
+                default { "Nytt rotcertifikat installerat, utfärdat av $cn (kan användas för att läsa krypterad trafik). Det gick inte att jämföra med Microsofts lista" }
+            }
+            $t = Valj $nyRot "Rotcertifikatet från $cn ändrades" "Rotcertifikatet från $cn togs bort"
+            $d = if ($Typ -eq 'Nytt') { "$Nytt, fingeravtryck $sist" } else { $detalj }
         }
         'tillägg' {
             $v = if ($Typ -eq 'Borta') { $Gammalt } else { $Nytt }
