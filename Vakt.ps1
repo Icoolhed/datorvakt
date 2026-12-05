@@ -149,6 +149,7 @@ function Get-StartProgram([string]$Rad) {
         if ($butik -or $fil -like '*\WindowsApps\*') { 'app från Microsoft Store' }
         elseif ($fil -notmatch '[\\/]') { '' }
         elseif ($fil -match '\\(Temp|Tmp|Downloads|Hämtade filer)\\' -or $fil -like '*\Users\Public\*') { 'ligger i en tillfällig mapp, det är ovanligt' }
+        elseif ($fil -like '*\DriverStore\*') { 'hör till en drivrutin' }
         elseif ($fil -like "$env:SystemRoot\*") { 'del av Windows' }
         elseif ($fil -like "$env:ProgramFiles\*" -or $fil -like "${env:ProgramFiles(x86)}\*") { 'installerat program' }
         elseif ($fil -like '*\Users\*' -or $fil -like '%*') { 'ligger i användarmappen' }
@@ -237,7 +238,7 @@ function Format-Handelse([string]$Typ, [string]$K, $Gammalt, $Nytt) {
         'schemalagt' {
             # Visa uppgiftens namn utan användar-id och löpnummer, och säg vilket program den kör.
             $led = @($namn.TrimStart('\').Split('\') | Where-Object { $_ -and $_ -notmatch '^S-1-\d+(-\d+)+$' })
-            $u = $led[-1] -replace '[-_ ]?\{[0-9A-Fa-f-]{36}\}', ''
+            $u = $led[-1] -replace '[-_ ]?\{?[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}?', '' -replace '[-_ ]?S-1-\d+(-\d+)+$', ''
             if (-not $u) { $u = $led[-1] }
             $u = Q $u
             if ($led.Count -gt 1) { $u = "$u i mappen $(Q ($led[0..($led.Count - 2)] -join '\'))" }
