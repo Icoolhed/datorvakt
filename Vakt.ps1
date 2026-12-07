@@ -515,9 +515,23 @@ $Insamlare['autostart/'] = {
     $h
 }
 
+# Windows tips och förslag ("SoftLanding") skapar och tar bort egna uppgifter flera gånger per dag, med nya
+# slumpnamn varje gång. De hoppas över, men bara när uppgiften kör en av Windows tre egna funktioner för just
+# detta. En uppgift i samma mapp som startar ett program eller en annan funktion larmar som vanligt.
+$SoftLandingFunktioner = @(
+    '{AF28889E-B0FD-494C-9FB0-D3B058A96B34}'
+    '{F47D8C53-0B74-4A66-959D-367710AB1F84}'
+    '{F576B2F9-7850-4226-ADB0-E5993FED4F02}'
+)
+
 $Insamlare['schemalagt/'] = {
     $h = @{}
     Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\Microsoft\*' -and $_.TaskName -notlike "$EgenTask*" } | ForEach-Object {
+        if ($_.TaskPath -match '^\\SoftLanding\\S-1-5-21-[\d-]+\\$') {
+            $atg = @($_.Actions)
+            $okanda = @($atg | Where-Object { $_.Execute -or $SoftLandingFunktioner -notcontains "$($_.ClassId)".ToUpper() })
+            if ($atg.Count -gt 0 -and $okanda.Count -eq 0) { return }
+        }
         $gor = ($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)".Trim() }) -join ' | '
         if ($_.State -eq 'Disabled') { $gor = "(avstängd) $gor" }
         $h["schemalagt/$($_.TaskPath)$($_.TaskName)"] = $gor
