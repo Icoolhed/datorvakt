@@ -1,5 +1,12 @@
 # Datorvakt
 
+> **In English:** Datorvakt ("computer guard") is an alarm for Windows, written in PowerShell. Every 15 minutes it
+> compares the machine's security state (Defender, firewall, UAC, accounts, listening ports, autostart, scheduled
+> tasks, services, hosts file, DNS, root certificates, browser extensions and more) with a saved baseline and sends
+> a push notification through [ntfy](https://ntfy.sh) when something changes. It also sets out decoy password files
+> and alarms when a program other than the browser reads the browser's cookies or saved passwords. The scripts,
+> their output and the rest of this README are in Swedish.
+
 Ett larm för Windows som säger till på datorn och i mobilen när datorns säkerhetsläge ändras.
 Skrivet i PowerShell, kräver inget annat än Windows och appen ntfy i mobilen.
 
@@ -16,7 +23,7 @@ Skrivet i PowerShell, kräver inget annat än Windows och appen ntfy i mobilen.
 
 ## Installera på en ny eller ominstallerad dator
 
-1. Hämta hit koden (kräver Git och att du är inloggad på GitHub):
+1. Hämta hit koden (kräver Git):
 
    ```powershell
    git clone https://github.com/Icoolhed/datorvakt C:\datorvakt
