@@ -35,6 +35,7 @@ $LoggFil     = Join-Path $StateDir 'larm.log'
 $FelFil      = Join-Path $StateDir 'fel.log'
 $StatusFil   = Join-Path $StateDir 'status.json'
 $HardadFil   = Join-Path $StateDir 'harda-fore.json'   # finns om Harda.ps1 har körts på den här datorn
+$HandelseFil = Join-Path $StateDir 'handelser.json'    # hur långt fram i Windows händelselogg vakten har läst
 $EgenTask    = 'Datorvakt'
 New-Item -ItemType Directory -Force $StateDir | Out-Null
 
@@ -763,6 +764,53 @@ function Update-Status([int]$NyaLarm) {
     $antal
 }
 
+# Ändringar som gjorts och ställts tillbaka mellan två körningar syns inte när läget jämförs.
+# De står kvar i Defenders händelselogg, så den läses från förra körningen och framåt.
+# Bara sådant som redan är återställt tas med här. Det som fortfarande är ändrat larmar jämförelsen om.
+function Get-Flyktiga([hashtable]$Bas, [hashtable]$Nu) {
+    $ut = New-Object System.Collections.Generic.List[string]
+    $fran = (Get-Date).AddMinutes(-20)
+    try {
+        if (Test-Path $HandelseFil) { $fran = [datetime]((Get-Content $HandelseFil -Raw -Encoding UTF8 | ConvertFrom-Json).Till) }
+    } catch { }
+    if (((Get-Date) - $fran).TotalDays -gt 7) { $fran = (Get-Date).AddDays(-7) }
+    try {
+        $h = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Windows Defender/Operational'; Id = 5001, 5007, 5010, 5012, 5013; StartTime = $fran } -ErrorAction SilentlyContinue |
+            Sort-Object TimeCreated)
+    }
+    catch {
+        Write-Fel "Defenders händelselogg gick inte att läsa: $($_.Exception.Message)"
+        return $ut
+    }
+    $kl = { param($t) if ($t.Date -eq (Get-Date).Date) { $t.ToString('HH:mm') } else { $t.ToString('yyyy-MM-dd HH:mm') } }
+    $paHelaTiden = { param($k) $Bas[$k] -eq 'True' -and $Nu[$k] -eq 'True' }
+
+    $e = @($h | Where-Object { $_.Id -eq 5001 })
+    if ($e.Count -gt 0 -and (& $paHelaTiden 'defender/RealTimeProtectionEnabled')) {
+        $ut.Add("Defenders realtidsskydd stängdes av kl $(& $kl $e[0].TimeCreated) och slogs på igen innan vakten hann se det")
+    }
+    $e = @($h | Where-Object { $_.Id -in 5010, 5012 })
+    if ($e.Count -gt 0 -and (& $paHelaTiden 'defender/AntivirusEnabled')) {
+        $ut.Add("Defenders genomsökning stängdes av kl $(& $kl $e[0].TimeCreated) och slogs på igen innan vakten hann se det")
+    }
+    $e = @($h | Where-Object { $_.Id -eq 5013 })
+    if ($e.Count -gt 0) {
+        $ut.Add("Något försökte ändra Defenders inställningar kl $(& $kl $e[0].TimeCreated) men stoppades av manipulationsskyddet$(if ($e.Count -gt 1) { " ($($e.Count) försök)" })")
+    }
+    $typer = @{ Paths = 'ExclusionPath'; Processes = 'ExclusionProcess'; Extensions = 'ExclusionExtension' }
+    $sedda = @{}
+    foreach ($x in @($h | Where-Object { $_.Id -eq 5007 })) {
+        # Det nya värdet ser ut som: HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths\C:\mapp = 0x0
+        $nytt = if ($x.Properties.Count -ge 4) { "$($x.Properties[3].Value)" } else { '' }
+        if ($nytt -notmatch '\\Exclusions\\(Paths|Processes|Extensions)\\(.+?)\s*=\s*0x[0-9a-fA-F]+\s*$') { continue }
+        $k = "defender/undantag/$($typer[$Matches[1]])/$($Matches[2])"
+        if ($Nu.ContainsKey($k) -or $Bas.ContainsKey($k) -or $sedda.ContainsKey($k)) { continue }
+        $sedda[$k] = $true
+        $ut.Add("Ett undantag lades till i Defender kl $(& $kl $x.TimeCreated) och togs bort igen: $(Q $Matches[2])")
+    }
+    , $ut
+}
+
 function Show-Larm([string]$Titel, [string[]]$Rader) {
     [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
     [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
@@ -892,6 +940,7 @@ if ($TestaLarm) {
     return
 }
 
+$korStart = Get-Date
 $bas = Read-Baslinje
 $forsta = ($bas.Count -eq 0)
 $nu = @{}
@@ -932,6 +981,7 @@ if ($Simulera) {
 
 if ($Init -or $forsta) {
     Save-Baslinje $nu
+    @{ Till = $korStart.ToString('s') } | ConvertTo-Json | Set-Content -Path $HandelseFil -Encoding UTF8
     Write-Logg "Utgångsläge sparat ($($nu.Count) punkter bevakas)"
     [void](Update-Status 0)
     "Utgångsläge sparat: $($nu.Count) punkter."
@@ -963,6 +1013,14 @@ foreach ($k in @($bas.Keys)) {
     if ($nu.ContainsKey($k)) { continue }
     if ($Klibbiga | Where-Object { $k.StartsWith($_) }) { $nu[$k] = $bas[$k] }
     else { Write-Logg (Format-Handelse 'Borta' $k $bas[$k] $null).Text }   # loggas men larmar inte
+}
+
+if (-not $Simulera) {
+    foreach ($rad in (Get-Flyktiga $bas $nu)) {
+        $larm.Add($rad)
+        $kort.Add($rad)
+        Write-Logg $rad
+    }
 }
 
 # Kritiska lägen: larmar vid varje körning tills de är åtgärdade.
@@ -998,6 +1056,7 @@ if ($Simulera) {
 }
 
 Save-Baslinje $nu
+@{ Till = $korStart.ToString('s') } | ConvertTo-Json | Set-Content -Path $HandelseFil -Encoding UTF8
 $idag = Update-Status $larm.Count
 
 if ($larm.Count -gt 0) {

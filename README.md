@@ -15,6 +15,9 @@ Skrivet i PowerShell, kräver inget annat än Windows och appen ntfy i mobilen.
 - **Vakten** (`Vakt.ps1`) kontrollerar var 15:e minut: Defender, brandvägg, UAC, fjärrskrivbord, konton och
   administratörer, lyssnande portar, autostart, schemalagda uppgifter, tjänster, hosts-filen, proxy, DNS,
   rotcertifikat, webbläsartillägg, Tailscale-enheter och inkommande brandväggsregler. Varje ändring larmar en gång.
+  Vakten startas också direkt när Windows loggar en ändring i Defender eller brandväggen eller en ny tjänst.
+  Den läser dessutom Defenders händelselogg, så att ett skydd som stängts av och slagits på igen mellan två
+  körningar ändå larmar.
 - **Livstecken** varje dag 20:00, så att det märks om larmet slutat gå.
 - **Lockbete** (`Lockbete.ps1`): falska lösenordsfiler. Larmar direkt när någon läser dem.
 - **Stöldvakt** (`Stoldvakt.ps1`): larmar när ett annat program än webbläsaren läser webbläsarens kakor och

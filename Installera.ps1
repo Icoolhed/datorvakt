@@ -14,9 +14,24 @@ $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -Repetiti
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
     -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
 
-Register-ScheduledTask -TaskName 'Datorvakt' -Action $action -Trigger $trigger -Settings $settings `
+# Vakten startas också direkt när Windows loggar en säkerhetsändring, så att larmet inte väntar på nästa kvart.
+# Defender: skydd avstängt, inställning ändrad, hot hittat. Brandväggen: inställning eller regel ändrad. System: ny tjänst.
+$defLogg = 'Microsoft-Windows-Windows Defender/Operational'
+$bvLogg  = 'Microsoft-Windows-Windows Firewall With Advanced Security/Firewall'
+$fraga = @"
+<QueryList>
+  <Query Id="0" Path="$defLogg"><Select Path="$defLogg">*[System[(EventID=1116 or EventID=5001 or EventID=5007 or EventID=5010 or EventID=5012 or EventID=5013)]]</Select></Query>
+  <Query Id="1" Path="$bvLogg"><Select Path="$bvLogg">*[System[(EventID=2003 or EventID=2004 or EventID=2005 or EventID=2006 or EventID=2052 or EventID=2083 or EventID=2097 or EventID=2099)]]</Select></Query>
+  <Query Id="2" Path="System"><Select Path="System">*[System[Provider[@Name='Service Control Manager'] and (EventID=7045)]]</Select></Query>
+</QueryList>
+"@
+$handelse = New-CimInstance -ClientOnly -CimClass (Get-CimClass -ClassName MSFT_TaskEventTrigger -Namespace Root/Microsoft/Windows/TaskScheduler)
+$handelse.Enabled = $true
+$handelse.Subscription = $fraga
+
+Register-ScheduledTask -TaskName 'Datorvakt' -Action $action -Trigger @($trigger, $handelse) -Settings $settings `
     -Description 'Larmar när datorns säkerhetsläge ändras.' -Force | Out-Null
-'Datorvakt är schemalagd var 15:e minut.'
+'Datorvakt är schemalagd var 15:e minut och startas direkt när Windows loggar en säkerhetsändring.'
 
 # Dagligt livstecken till mobilen. Uteblir det en dag datorn varit på har larmet slutat gå.
 $liv = New-ScheduledTaskAction -Execute 'conhost.exe' `
