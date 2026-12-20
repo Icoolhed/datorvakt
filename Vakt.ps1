@@ -811,6 +811,37 @@ function Get-Flyktiga([hashtable]$Bas, [hashtable]$Nu) {
     , $ut
 }
 
+# Schemaläggaren tar inte alltid igen en genomsökning som missats för att datorn var avstängd.
+# Vakten går var 15:e minut, så den startar sökningen själv när den senaste är för gammal.
+# Ett försök per sökning var sjätte timme, så att en sökning som inte går att köra inte startas om i ett.
+function Start-MissadSokning {
+    try {
+        $s = Get-MpComputerStatus
+        $fil = Join-Path $StateDir 'sokning-forsok.json'
+        $forsok = @{}
+        if (Test-Path $fil) {
+            try {
+                $o = Get-Content $fil -Raw -Encoding UTF8 | ConvertFrom-Json
+                foreach ($p in $o.PSObject.Properties) { $forsok[$p.Name] = "$($p.Value)" }
+            } catch { }
+        }
+        foreach ($x in @(@{ Namn = 'fullsökning'; Alder = $s.FullScanAge; Max = 7 }, @{ Namn = 'snabbsökning'; Alder = $s.QuickScanAge; Max = 1 })) {
+            if ([double]$x.Alder -le $x.Max) { continue }
+            $t = Get-ScheduledTask -TaskName "$EgenTask $($x.Namn)" -ErrorAction SilentlyContinue
+            if (-not $t) { continue }
+            if ("$($t.State)" -ne 'Ready') { break }   # en sökning pågår redan eller uppgiften är avstängd
+            if ($forsok.ContainsKey($x.Namn) -and ((Get-Date) - [datetime]$forsok[$x.Namn]).TotalHours -lt 6) { continue }
+            Start-ScheduledTask -TaskName "$EgenTask $($x.Namn)"
+            $forsok[$x.Namn] = (Get-Date).ToString('s')
+            $forsok | ConvertTo-Json | Set-Content -Path $fil -Encoding UTF8
+            $dagar = if ([double]$x.Alder -gt 10000) { 'aldrig körts' } else { "inte körts på $($x.Alder) dagar" }
+            Write-Logg "Defenders $($x.Namn) hade $dagar och startades av vakten"
+            break   # en sökning i taget
+        }
+    }
+    catch { Write-Fel "Kunde inte kontrollera Defenders genomsökningar: $($_.Exception.Message)" }
+}
+
 function Show-Larm([string]$Titel, [string[]]$Rader) {
     [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
     [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
@@ -1058,6 +1089,7 @@ if ($Simulera) {
 Save-Baslinje $nu
 @{ Till = $korStart.ToString('s') } | ConvertTo-Json | Set-Content -Path $HandelseFil -Encoding UTF8
 $idag = Update-Status $larm.Count
+Start-MissadSokning
 
 if ($larm.Count -gt 0) {
     Show-Larm "Datorvakt: $($larm.Count) ändring$(if ($larm.Count -ne 1) { 'ar' })" $larm.ToArray()
