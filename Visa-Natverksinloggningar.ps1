@@ -37,4 +37,4 @@ else {
         Format-Table -AutoSize
 }
 ''
-'Laptopen hade Tailscale-adressen 100.125.204.94. Markera och kopiera texten ovan om du vill att Claude tittar på den.'
+'Markera och kopiera texten ovan om du vill att Claude tittar på den.'
