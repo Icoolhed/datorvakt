@@ -149,6 +149,9 @@ if (Test-Path -LiteralPath $ffRot) {
 }
 $discord = "$roaming\discord\Local Storage\leveldb"
 if (Test-Path -LiteralPath $discord) { $mappar += @{ Sokvag = $discord; Vad = 'inloggningen i Discord' } }
+# Discord Phoenix (den nya appen) har egna sessionsfiler, även i undermappar för varje konto. Regeln ärvs dit.
+$phoenix = "$roaming\discord\phoenix"
+if (Test-Path -LiteralPath $phoenix) { $mappar += @{ Sokvag = $phoenix; Vad = 'inloggningen i Discord' } }
 
 if ($filer.Count + $mappar.Count -eq 0) { "Hittade inga webbläsarfiler att bevaka under $profil."; return }
 
@@ -164,6 +167,7 @@ $tillatna = @(
     "$pf\Mozilla Firefox\firefox.exe"
     "$pf86\Mozilla Firefox\firefox.exe"
     "$lokal\Discord\app-*\Discord.exe"
+    "$lokal\Discord\phoenix-*\Discord.exe"
 )
 # Program som tidigare lagts till med -Tillat behålls.
 $gammal = Read-Config
