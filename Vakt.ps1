@@ -955,6 +955,22 @@ if ($Lockbete -or $Stold) {
         return
     }
     $rad = "LOCKBETE: filen $filnamn lästes av programmet $progNamn"
+    # Kända falsklarm på just den här datorn står i state\lockbete-kanda.json: { "Kanda": [ { "Program": "...", "Fil": "..." } ] }.
+    # Hela sökvägen till både program och fil måste stämma. De loggas men ger ingen notis.
+    # Går filen inte att läsa larmar allt som vanligt.
+    $kandaFil = Join-Path $StateDir 'lockbete-kanda.json'
+    if (Test-Path $kandaFil) {
+        try {
+            $kanda = @((Get-Content $kandaFil -Raw -Encoding UTF8 | ConvertFrom-Json).Kanda)
+            foreach ($x in $kanda) {
+                if ($x.Program -and $x.Fil -and $LockProgram -eq $x.Program -and $LockFil -eq $x.Fil) {
+                    Write-Logg "$rad, känt och utan notis ($LockProgram läste $LockFil)"
+                    return
+                }
+            }
+        }
+        catch { Write-Fel "Listan över kända falsklarm gick inte att läsa: $($_.Exception.Message)" }
+    }
     Write-Logg "$rad ($LockProgram läste $LockFil)"
     $titel = if ($Simulera) { 'Datorvakt TEST: lockbetet rördes' } else { 'Datorvakt: lockbetet rördes' }
     Show-Larm $titel ($test + @($rad, 'Öppnade du inte filen själv kan någon vara inne på datorn.'))
