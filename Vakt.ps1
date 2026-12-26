@@ -720,14 +720,28 @@ $Insamlare['brandregel/'] = {
 
 # ---------- Hjälpfunktioner ----------
 
+# En fil går inte att skriva till medan ett annat program läser den. Därför görs flera försök under ungefär en sekund.
+# Returnerar $true om det gick. Kastar aldrig fel, så att en upptagen fil inte kan stoppa ett larm.
+function Invoke-Skrivning([scriptblock]$Skrivning) {
+    for ($forsokNr = 1; $forsokNr -le 10; $forsokNr++) {
+        try { & $Skrivning | Out-Null; return $true }
+        catch { if ($forsokNr -lt 10) { Start-Sleep -Milliseconds 100 } }
+    }
+    $false
+}
+
 function Write-Logg([string]$Rad) {
     $markning = if ($Simulera) { '[TEST] ' } else { '' }
-    Add-Content -Path $LoggFil -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm')  $markning$Rad" -Encoding UTF8
+    $helRad = "$(Get-Date -Format 'yyyy-MM-dd HH:mm')  $markning$Rad"
+    if (-not (Invoke-Skrivning { Add-Content -Path $LoggFil -Value $helRad -Encoding UTF8 })) {
+        Write-Fel "Raden kunde inte skrivas i larm.log: $markning$Rad"
+    }
 }
 
 # Tekniska fel hamnar i en egen fil, så att larmloggen bara innehåller händelser.
 function Write-Fel([string]$Rad) {
-    Add-Content -Path $FelFil -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm')  $Rad" -Encoding UTF8
+    $helRad = "$(Get-Date -Format 'yyyy-MM-dd HH:mm')  $Rad"
+    [void](Invoke-Skrivning { Add-Content -Path $FelFil -Value $helRad -Encoding UTF8 })
 }
 
 function Read-Baslinje {
@@ -760,7 +774,8 @@ function Update-Status([int]$NyaLarm) {
         catch { }
     }
     $antal += $NyaLarm
-    @{ Datum = $idag; Larm = $antal; SenasteKontroll = (Get-Date).ToString('s') } | ConvertTo-Json | Set-Content -Path $StatusFil -Encoding UTF8
+    $statusJson = @{ Datum = $idag; Larm = $antal; SenasteKontroll = (Get-Date).ToString('s') } | ConvertTo-Json
+    if (-not (Invoke-Skrivning { Set-Content -Path $StatusFil -Value $statusJson -Encoding UTF8 })) { Write-Fel 'status.json kunde inte skrivas, filen var upptagen' }
     $antal
 }
 
@@ -940,7 +955,8 @@ if ($Lockbete -or $Stold) {
     $senast[$nyckel] = (Get-Date).ToString('s')
     # Gamla poster rensas, så att filen inte växer.
     foreach ($k in @($senast.Keys)) { if (((Get-Date) - [datetime]$senast[$k]).TotalDays -gt 1) { $senast.Remove($k) } }
-    $senast | ConvertTo-Json | Set-Content -Path $senastFil -Encoding UTF8
+    $senastJson = $senast | ConvertTo-Json
+    if (-not (Invoke-Skrivning { Set-Content -Path $senastFil -Value $senastJson -Encoding UTF8 })) { Write-Fel 'lockbete-senast.json kunde inte skrivas, filen var upptagen' }
 
     $filnamn  = if ($LockFil) { Split-Path $LockFil -Leaf } else { 'okänd fil' }
     $progNamn = if ($LockProgram) { Split-Path $LockProgram -Leaf } else { 'okänt program' }
@@ -1102,9 +1118,11 @@ if ($Simulera) {
     return
 }
 
-Save-Baslinje $nu
-@{ Till = $korStart.ToString('s') } | ConvertTo-Json | Set-Content -Path $HandelseFil -Encoding UTF8
-$idag = Update-Status $larm.Count
+# Går utgångsläget inte att spara visas larmet ändå. Samma ändring larmar då igen vid nästa körning.
+if (-not (Invoke-Skrivning { Save-Baslinje $nu })) { Write-Fel 'Utgångsläget kunde inte sparas. Samma ändringar larmar igen nästa gång' }
+$handelseJson = @{ Till = $korStart.ToString('s') } | ConvertTo-Json
+if (-not (Invoke-Skrivning { Set-Content -Path $HandelseFil -Value $handelseJson -Encoding UTF8 })) { Write-Fel 'handelser.json kunde inte skrivas, filen var upptagen' }
+$idag =Update-Status $larm.Count
 Start-MissadSokning
 
 if ($larm.Count -gt 0) {
