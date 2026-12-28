@@ -886,6 +886,8 @@ function Send-Mobil([string[]]$Rader, [string]$Prioritet = 'high', [string]$Tagg
         if (-not $cfg.Url) { return $false }
         $visa = @($Rader | Select-Object -First 8)
         if ($Rader.Count -gt 8) { $visa += "+ $($Rader.Count - 8) till" }
+        # Kopierar man meddelandet i appen följer rubriken inte med. Därför står dator och tid även i texten.
+        $visa += "Dator: $env:COMPUTERNAME, $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $kropp = [Text.Encoding]::UTF8.GetBytes(($visa -join "`n"))
         Invoke-RestMethod -Uri $cfg.Url -Method Post -Body $kropp -ContentType 'text/plain; charset=utf-8' `
