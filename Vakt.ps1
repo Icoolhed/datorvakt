@@ -29,6 +29,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Utan detta ritar Windows en förloppsrad i konsolfönstret. Försvinner fönstret mitt i en kontroll
+# misslyckas då avläsningen av Defender, brandväggen med flera, fast inget är fel på dem.
+$ProgressPreference = 'SilentlyContinue'
 $StateDir    = Join-Path $PSScriptRoot 'state'
 $BaslinjeFil = Join-Path $StateDir 'baslinje.json'
 $LoggFil     = Join-Path $StateDir 'larm.log'
@@ -671,14 +674,21 @@ $Insamlare['tailscale/'] = {
     $exe = (Get-Command tailscale -ErrorAction SilentlyContinue).Source
     if (-not $exe) { $exe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe' }
     if (-not (Test-Path $exe)) { return @{} }   # Tailscale finns inte på den här datorn
-    $ErrorActionPreference = 'Continue'
-    # Tailscale skriver UTF-8. Utan det här tolkas å/ä/ö olika beroende på hur skriptet startats, vilket ger falsklarm.
-    $gammal = [Console]::OutputEncoding
-    try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
-    try { $ut = & $exe status --json }
-    finally { try { [Console]::OutputEncoding = $gammal } catch { } }
-    if ($LASTEXITCODE -ne 0 -or -not $ut) { throw 'Tailscale svarade inte' }
-    $j = ($ut | Out-String) | ConvertFrom-Json
+    # Startas i ett eget dolt fönster, så att avläsningen fungerar även om vaktens fönster har försvunnit.
+    # Tailscale skriver UTF-8. Utan att det sägs här tolkas å/ä/ö fel, vilket ger falsklarm.
+    $info = New-Object Diagnostics.ProcessStartInfo $exe, 'status --json'
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $lasning = $process.StandardOutput.ReadToEndAsync()
+        if (-not $process.WaitForExit(20000)) { $process.Kill(); throw 'Tailscale svarade inte' }
+        $ut = $lasning.Result
+        if ($process.ExitCode -ne 0 -or -not $ut) { throw 'Tailscale svarade inte' }
+    } finally { $process.Dispose() }
+    $j = $ut | ConvertFrom-Json
     if ($j.BackendState -ne 'Running') { throw "Tailscale är inte igång ($($j.BackendState))" }
     $h = @{}
     if ($j.Peer) {
